@@ -271,7 +271,7 @@ class StartPage(Gtk.ScrolledWindow):
             for e in self.win.index.recently_added():
                 items.append(("app", e))
         if cfg.get("show_recent_files"):
-            for f in files.recent_files(self.m['rec_more']):
+            for f in self.win.recent()[:self.m['rec_more']]:
                 items.append(("file", f))
         limit = self.m['rec_more'] if self.recommended_expanded else self.m['rec']
         for n, (kind, obj) in enumerate(items[:limit]):

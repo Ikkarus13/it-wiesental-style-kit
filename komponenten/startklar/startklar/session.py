@@ -76,12 +76,15 @@ def open_uri(uri, timestamp=0):
     if DRY:
         log.append(("open", uri))
         return True
-    try:
-        Gio.AppInfo.launch_default_for_uri(uri, _ctx(timestamp))
-        return True
-    except GLib.Error as e:
-        print("Startklar: Öffnen fehlgeschlagen:", uri, e.message)
-        return False
+    # asynchron: GIO fragt dabei Dateiinfos ab – auf einem hängenden Laufwerk
+    # (OneDrive) würde der synchrone Aufruf die Oberfläche einfrieren
+    def done(_src, res):
+        try:
+            Gio.AppInfo.launch_default_for_uri_finish(res)
+        except GLib.Error as e:
+            print("Startklar: Öffnen fehlgeschlagen:", uri, e.message)
+    Gio.AppInfo.launch_default_for_uri_async(uri, _ctx(timestamp), None, done)
+    return True
 
 
 def open_path(path, timestamp=0):
@@ -94,11 +97,17 @@ def show_in_folder(path, timestamp=0):
         log.append(("reveal", path))
         return True
     uri = Gio.File.new_for_path(path).get_uri()
+
+    def done(bus, res):
+        try:
+            bus.call_finish(res)
+        except GLib.Error:
+            open_path(os.path.dirname(path) or "/", timestamp)
     try:
-        Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+        Gio.bus_get_sync(Gio.BusType.SESSION, None).call(
             "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
             "org.freedesktop.FileManager1", "ShowItems",
-            GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE, 3000, None)
+            GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE, 5000, None, done)
         return True
     except GLib.Error:
         return open_path(os.path.dirname(path) or "/", timestamp)

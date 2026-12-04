@@ -373,7 +373,7 @@ class SearchPage(Gtk.Box):
         loc = ui.label(_short(os.path.dirname(path)), xalign=0.5)
         loc.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         box.pack_start(loc, False, False, 0)
-        if not files._under(path, files.foreign_mounts()):
+        if not files.is_foreign(path, files.foreign_mounts()):
             try:
                 mtime = os.stat(path).st_mtime
                 box.pack_start(ui.label("Zuletzt geändert", "dim", xalign=0.5), False, False, 4)

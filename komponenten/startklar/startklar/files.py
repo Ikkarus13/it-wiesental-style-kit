@@ -9,6 +9,7 @@ z. B. den Bereitschaftsmodus.
 import datetime
 import os
 import re
+import stat
 import threading
 import time
 
@@ -52,6 +53,37 @@ def _under(path, mounts):
     return False
 
 
+def is_foreign(path, mounts, max_links=32):
+    """Liegt der Pfad – auch über Verknüpfungen wie ~/Dokumente → OneDrive – auf
+    einem FUSE-/Netzlaufwerk? Löst Verknüpfungen Stück für Stück auf und fragt
+    dabei NIE etwas auf einem solchen Laufwerk ab (lstat nur auf lokalen Teilen):
+    Ein hängendes Laufwerk kann diese Prüfung also nicht blockieren."""
+    parts = [p for p in os.path.normpath(os.path.abspath(path)).split("/") if p]
+    cur, i, links = "/", 0, 0
+    while i < len(parts):
+        nxt = os.path.join(cur, parts[i])
+        if _under(nxt, mounts):
+            return True
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return False                    # lokal nicht vorhanden
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > max_links:
+                return False                # Schleife
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return False
+            target = os.path.normpath(os.path.join(cur, target))
+            parts = [p for p in target.split("/") if p] + parts[i + 1:]
+            cur, i = "/", 0
+            continue
+        cur, i = nxt, i + 1
+    return _under(cur, mounts)
+
+
 # ---------------------------------------------------------------- Empfohlen
 class RecentFile:
     __slots__ = ("path", "uri", "name", "time", "mime", "is_dir")
@@ -61,15 +93,25 @@ class RecentFile:
         self.is_dir = is_dir
 
 
-def recent_files(limit=40):
-    mgr = Gtk.RecentManager.get_default()
-    mounts = foreign_mounts()
-    out, seen = [], set()
-    items = sorted(mgr.get_items(), key=lambda it: -max(it.get_modified(), it.get_visited()))
-    for it in items:
+def _read_recent_raw():
+    """Einträge des RecentManagers als reine Daten (nur im Hauptthread aufrufen,
+    greift auf keine Datei zu)."""
+    raw = []
+    for it in Gtk.RecentManager.get_default().get_items():
         uri = it.get_uri()
-        if not uri.startswith("file://"):
-            continue
+        if uri.startswith("file://"):
+            raw.append((uri, it.get_mime_type() or "", it.get_display_name() or "",
+                        max(it.get_modified(), it.get_visited())))
+    raw.sort(key=lambda t: -t[3])
+    return raw
+
+
+def check_recent(raw, limit=60, mounts=None):
+    """Prüft, welche Einträge es noch gibt (läuft im Hintergrund-Thread).
+    Dateien auf FUSE-/Netzlaufwerken werden nicht angefasst, sondern übernommen."""
+    mounts = foreign_mounts() if mounts is None else mounts
+    out, seen = [], set()
+    for uri, mime, name, ts in raw:
         try:
             path = GLib.filename_from_uri(uri)[0]
         except GLib.Error:
@@ -77,19 +119,70 @@ def recent_files(limit=40):
         if path in seen:
             continue
         seen.add(path)
-        mime = it.get_mime_type() or ""
         is_dir = mime in ("inode/directory", "x-directory/normal")
-        # Auf FUSE nicht nachsehen (könnte hängen) – lokal schon
-        if not _under(path, mounts):
+        if not is_foreign(path, mounts):
             if not os.path.exists(path):
                 continue
             is_dir = os.path.isdir(path)
-        out.append(RecentFile(path, uri, it.get_display_name() or os.path.basename(path),
-                              max(it.get_modified(), it.get_visited()),
+        out.append(RecentFile(path, uri, name or os.path.basename(path), ts,
                               "inode/directory" if is_dir else mime, is_dir))
         if len(out) >= limit:
             break
     return out
+
+
+class RecentFiles:
+    """„Zuletzt verwendet“ mit Zwischenspeicher: Das Menü zeigt sofort den
+    letzten bekannten Stand, geprüft wird im Hintergrund. Hängt ein Laufwerk
+    trotzdem, bleibt höchstens dieser eine Thread stehen – nie die Oberfläche."""
+
+    def __init__(self, limit=60):
+        self.limit = limit
+        self.items = []
+        self.ready = False
+        self._running = False
+        self._again = False
+        self._listeners = []
+
+    def connect_updated(self, cb):
+        self._listeners.append(cb)
+
+    def get(self):
+        return list(self.items)
+
+    def forget(self, uri):
+        self.items = [r for r in self.items if r.uri != uri]
+
+    def refresh(self):
+        if self._running:
+            self._again = True              # nach dem laufenden Durchgang noch einmal
+            return
+        self._again = False
+        raw = _read_recent_raw()
+        self._running = True
+        threading.Thread(target=self._work, args=(raw,), name="startklar-recent",
+                         daemon=True).start()
+
+    def _work(self, raw):
+        try:
+            items = check_recent(raw, self.limit)
+        except Exception as e:              # nie die Liste verlieren
+            print("Startklar: Zuletzt verwendet nicht lesbar:", e)
+            items = None
+        GLib.idle_add(self._done, items)
+
+    def _done(self, items):
+        self._running = False
+        if items is not None:
+            changed = [(r.path, r.time) for r in items] != [(r.path, r.time) for r in self.items]
+            self.items = items
+            self.ready = True
+            if changed:
+                for cb in self._listeners:
+                    cb()
+        if self._again:
+            self.refresh()
+        return False
 
 
 def forget_recent(uri):

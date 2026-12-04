@@ -31,7 +31,10 @@ class MenuWindow(Gtk.Window):
             from .apps import default_pinned
             cfg.set("pinned", default_pinned(index))
         self.pinned = list(cfg.get("pinned"))
-        self._recent = None
+        # Zuletzt verwendet: im Hintergrund geprüft (ein hängendes Laufwerk wie
+        # OneDrive darf das Menü nicht einfrieren)
+        self.recent_files = files.RecentFiles(60)
+        self.recent_files.connect_updated(self._recent_updated)
         self._backdrop = None
         self._offset = 0.0
         self._anim = 0
@@ -113,7 +116,9 @@ class MenuWindow(Gtk.Window):
         self.connect("realize", lambda *_a: self._apply_input_shape())
         self.connect("size-allocate", lambda *_a: self._apply_input_shape())
         index.connect_changed(lambda: self.start.mark_dirty("pinned", "all", "recommended"))
-        Gtk.RecentManager.get_default().connect("changed", lambda *_a: self._recent_changed())
+        Gtk.RecentManager.get_default().connect("changed",
+                                                lambda *_a: self.recent_files.refresh())
+        self.recent_files.refresh()
         self.overlay.show_all()
         self.stack.set_visible_child_name("start")
 
@@ -285,13 +290,17 @@ class MenuWindow(Gtk.Window):
             self.search.select(self.search.selected)
 
     def recent(self):
-        if self._recent is None:
-            self._recent = files.recent_files(60)
-        return self._recent
+        return self.recent_files.get()
 
-    def _recent_changed(self):
-        self._recent = None
+    def _recent_updated(self):
+        """Neue Liste aus dem Hintergrund: sichtbare Ansicht nachziehen."""
         self.start.mark_dirty("recommended")
+        if not self.get_visible():
+            return
+        if self.stack.get_visible_child_name() == "search":
+            self.search.update(self.search.query)
+        elif not self.layer.is_open:
+            self.start.refresh()
 
     def app_menu(self, widget, x, y, entry, pinned=False):
         items = []
@@ -328,7 +337,7 @@ class MenuWindow(Gtk.Window):
 
     def _forget(self, uri):
         files.forget_recent(uri)
-        self._recent = None
+        self.recent_files.forget(uri)
         self.start.mark_dirty("recommended")
         self.start.refresh()
 
@@ -460,7 +469,7 @@ class MenuWindow(Gtk.Window):
         self._backdrop = self._capture(x, y, w, h) if (
             self.composited and get_config().get("acrylic")) else None
 
-        self._recent = None
+        self.recent_files.refresh()
         self.layer.close()
         self.entry.set_text(text or "")
         self.stack.set_visible_child_name("search" if text else "start")

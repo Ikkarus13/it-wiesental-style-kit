@@ -6,7 +6,7 @@ die Aktion „toggle“ auf und übergibt dabei Monitor und Panel-Lage.
 """
 import os
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 APP_ID = "org.startklar.App"
 DBUS_PATH = "/org/startklar/App"
 SIGNAL_IFACE = "org.startklar.Menu"

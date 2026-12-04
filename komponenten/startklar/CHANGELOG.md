@@ -1,5 +1,12 @@
 # Änderungen
 
+
+## 0.4.1
+
+- Startmenü fror ein, wenn OneDrive (oder ein anderes Netzlaufwerk) gerade nicht antwortete: Dateien hinter Verknüpfungen wie ~/Dokumente → OneDrive wurden beim Öffnen abgefragt. Solche Pfade werden jetzt erkannt, ohne das Laufwerk anzufassen.
+- „Zuletzt verwendet“ wird im Hintergrund geprüft; das Menü öffnet sofort mit dem letzten bekannten Stand
+- Dateien öffnen und „Dateispeicherort öffnen“ laufen asynchron und blockieren das Menü nicht mehr
+
 ## 0.4.0
 
 - Verwaltung durch ein Style Kit: Steht «startklar» in `~/.config/style-kit/verwaltet.json`, sucht und installiert Startklar keine Updates mehr selbst (kein Punkt am Ein/Aus-Knopf, keine Meldung). «Nach Updates suchen» und die Einstellungen sagen dann «Updates für Startklar kommen über das …» und bieten einen Knopf zum Öffnen des Kits.

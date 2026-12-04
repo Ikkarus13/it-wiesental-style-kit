@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.2.2
+
+- Enthalten: Startklar 0.4.1. Das Startmenü friert nicht mehr ein, wenn OneDrive oder ein anderes Netzlaufwerk gerade nicht antwortet; zuletzt verwendete Dateien werden im Hintergrund geprüft, Öffnen blockiert das Menü nicht mehr.
+
 ## 1.2.1
 
 - Enthalten: PWA link organizer 1.2.3. Links in einer per Doppelklick geöffneten Mail gehen jetzt auch an Edge; bisher gingen sie in Chrome auf. Neu sind ausserdem «Letzte Entscheidungen» in den Einstellungen der Erweiterung, und die Prüfung wiederholt sich, statt aufzugeben.
