@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.2.3
+
+- Enthalten: PWA-Tray 1.1.2. Teams wird mit neueren Edge-Versionen (ab etwa 159) wieder erkannt: Edge benennt die Fenster von Web-Apps neu, PWA-Tray fand Teams deshalb nicht mehr (kein Tray-Symbol, das ✕ beendete Teams). Erkannt wird jetzt über die App-ID.
+
 ## 1.2.2
 
 - Enthalten: Startklar 0.4.1. Das Startmenü friert nicht mehr ein, wenn OneDrive oder ein anderes Netzlaufwerk gerade nicht antwortet; zuletzt verwendete Dateien werden im Hintergrund geprüft, Öffnen blockiert das Menü nicht mehr.

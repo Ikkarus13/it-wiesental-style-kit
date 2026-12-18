@@ -11,6 +11,7 @@ Funktionsweise (X11):
 """
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -121,6 +122,28 @@ class X11:
     def active_window(self):
         v = self.prop(self.root, "_NET_ACTIVE_WINDOW")
         return v[0] if v else 0
+
+
+_APP_ID = re.compile(r"[a-p]{32}")
+
+
+def wm_class_matches(instance, configured):
+    """Gehoert ein Fenster (WM_CLASS-Instanz) zur konfigurierten PWA?
+
+    Chromium/Edge hat den Klassennamen von Web-Apps mehrfach geaendert: frueher
+    "crx__<app-id>" bzw. "crx_<app-id>", seit Edge ~159 "msedge-<app-id>-<Profil>"
+    (bei Chrome "chrome-<app-id>-<Profil>"). Entscheidend ist die 32-stellige App-ID."""
+    if not instance:
+        return False
+    if instance == configured:
+        return True
+    m = _APP_ID.search(configured or "")
+    if not m:
+        return False
+    app_id = m.group(0)
+    return (instance in (f"crx_{app_id}", f"crx__{app_id}")
+            or (instance.startswith(("msedge-", "chrome-", "chromium-"))
+                and f"-{app_id}-" in instance + "-"))
 
 
 def parse_color(hexstr, depth):
@@ -664,7 +687,7 @@ class PwaTray(Gtk.Application):
             if not wc:
                 continue
             for a in self.apps:
-                if wc[0] != a.cfg["wm_class"]:
+                if not wm_class_matches(wc[0], a.cfg["wm_class"]):
                     continue
                 # erstes = Hauptfenster; ein bereits verfolgtes Fenster behaelt aber Vorrang
                 # (nach dem Neu-Verwalten steht es hinten in der Liste)
