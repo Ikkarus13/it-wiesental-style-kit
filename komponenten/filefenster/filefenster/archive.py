@@ -347,6 +347,7 @@ class ZipJob(fileops._Job):
                         os.remove(target)
             except OSError:
                 pass
+            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 
@@ -451,6 +452,7 @@ class ExtractJob(fileops._Job):
         finally:
             if fresh and os.path.isdir(dest):
                 self.created = [self.dest]     # Rückgängig entfernt den ganzen neuen Ordner
+            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 
@@ -1023,6 +1025,7 @@ class ZipEditJob(fileops._Job):
                     os.remove(tmp)
             except OSError:
                 pass
+            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 

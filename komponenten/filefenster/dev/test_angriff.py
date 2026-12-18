@@ -216,7 +216,15 @@ job.run()
 check("Ordner nicht über Symlink in eigenen Unterordner kopiert",
       job.errors and "Unterordner" in job.errors[0][1]
       and not os.path.exists(os.path.join(a, "B", "A")))
-check("dnd erkennt dasselbe", dnd._inside(Gio.File.new_for_path(link), Gio.File.new_for_path(a)))
+_real_is_inside = fileops.is_inside
+fileops.is_inside = lambda *a: (_ for _ in ()).throw(AssertionError("Dateisystem beim Ziehen"))
+try:    # beim Ziehen (jede Mausbewegung) nie das Dateisystem fragen – das Kopieren prüft
+    fine = (dnd._inside(Gio.File.new_for_path(a + "/B"), Gio.File.new_for_path(a))
+            and not dnd._inside(Gio.File.new_for_path(BASE), Gio.File.new_for_path(a)))
+except AssertionError:
+    fine = False
+fileops.is_inside = _real_is_inside
+check("Ziehen prüft „in sich selbst“ ohne Dateisystem (kein Einfrieren)", fine)
 
 # TOCTOU beim endgültigen Löschen: Ordner wird während des Löschens gegen
 # einen Symlink nach draussen getauscht
@@ -295,6 +303,11 @@ other = FakeDrag(["text/uri-list"], dnd.COPY | dnd.MOVE)
 check("Firefox-Ziehen erkannt", dnd.from_browser(browser) and not dnd.from_browser(other))
 check("Chrome-Ziehen erkannt",
       dnd.from_browser(FakeDrag(["chromium/x-renderer-taint", "text/uri-list"], dnd.COPY)))
+dnd.decide(other, sf, df)          # Laufwerksabfrage läuft im Hintergrund – abwarten
+_end = GLib.get_monotonic_time() + 3_000_000
+while (dnd._fs_cache.get(sf[0].get_uri()) is None or dnd._fs_cache.get(df.get_uri()) is None) \
+        and GLib.get_monotonic_time() < _end:
+    GLib.MainContext.default().iteration(False)
 check("Aus dem Browser gleicher Datenträger: kopieren statt verschieben",
       dnd.decide(browser, sf, df)[0] == dnd.COPY and dnd.decide(other, sf, df)[0] == dnd.MOVE)
 check("Aus dem Browser in den Papierkorb: nicht erlaubt",
@@ -531,6 +544,28 @@ for bad_data in ({"time": "abc", "windows": []},
 check("Kaputte Sitzungsdatei nach Update: normaler Start statt Absturz", fine)
 check("Sitzung: Passwort aus Netzwerkadresse entfernt",
       "geheim" not in places.without_password("smb://anna:geheim@server/freigabe/"))
+
+# ---------------------------------------------------------------- USB-Stick: Daten wirklich schreiben
+check("Systemplatte gilt nicht als Wechseldatenträger",
+      fileops.removable_dir(Gio.File.new_for_path(os.path.expanduser("~"))) is None)
+try:
+    fileops._sync_dir(BASE)
+    fine = True
+except Exception:
+    fine = False
+check("syncfs auf einen Ordner klappt", fine)
+usb = os.path.join(BASE, "usbstick")
+os.makedirs(usb, exist_ok=True)
+synced, real_rd, real_sync = [], fileops.removable_dir, fileops._sync_dir
+fileops.removable_dir = lambda g: usb if g is not None and (g.get_path() or "").startswith(usb) else None
+fileops._sync_dir = lambda p: synced.append(p)
+fin = []
+fileops.transfer([Gio.File.new_for_path(pyfile)], Gio.File.new_for_path(usb),
+                 on_done=lambda created: fin.append(created))
+spin(lambda: fin, 10)
+fileops.removable_dir, fileops._sync_dir = real_rd, real_sync
+check("Kopieren auf den „Stick“: erst nach dem Zurückschreiben fertig",
+      fin and synced == [usb] and os.path.exists(os.path.join(usb, "werkzeug.py")))
 
 shutil.rmtree(BASE, ignore_errors=True)
 print(f"{ok}/{total} Prüfungen bestanden")

@@ -294,8 +294,12 @@ os.makedirs(os.path.join(D, "daten", "unter"))
 os.symlink(os.path.join(D, "daten"), os.path.join(D, "verkn"))
 acts = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
 dest = Gio.File.new_for_path(os.path.join(D, "verkn", "unter"))
-check("Ordner in eigenen Unterordner (über Verknüpfung): nicht ablegbar",
-      dnd.decide(Ctx(acts), [Gio.File.new_for_path(os.path.join(D, "daten"))], dest) == (0, 0))
+# Beim Ziehen nur Textvergleich (Dateisystemzugriffe bei jeder Mausbewegung liessen das
+# Fenster bei beschäftigten Laufwerken einfrieren) – die Verknüpfung fängt das Kopieren ab
+check("Ordner in eigenen Unterordner (über Verknüpfung): Kopieren lehnt ab",
+      fileops.is_inside(dest, Gio.File.new_for_path(os.path.join(D, "daten")))
+      and dnd.decide(Ctx(acts), [Gio.File.new_for_path(os.path.join(D, "daten"))],
+                     Gio.File.new_for_path(os.path.join(D, "daten", "unter"))) == (0, 0))
 os.symlink(os.path.join(D, "daten"), os.path.join(D, "link-auf-daten"))
 check("Verknüpfung auf den Ordner darf hinein (bleibt Verknüpfung)",
       dnd.decide(Ctx(acts), [Gio.File.new_for_path(os.path.join(D, "link-auf-daten"))], dest)[0] != 0)

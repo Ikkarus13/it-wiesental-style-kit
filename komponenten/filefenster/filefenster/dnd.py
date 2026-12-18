@@ -16,6 +16,7 @@ In eine geöffnete (lokale) ZIP-Datei wird kopiert, mit Umschalt verschoben.
     source_begin(context, files, pixbuf, button) / source_data_get / source_end
 """
 import os
+import threading
 
 import cairo
 from gi.repository import Gdk, Gio, GLib, Gtk
@@ -176,8 +177,11 @@ def _real(gfile):
 
 
 def _inside(dest, f):
-    """Liegt dest in f (oder ist f) – auch über einen verknüpften Pfad?"""
-    return fileops.is_inside(dest, f)
+    """Liegt dest in f (oder ist f)? Beim Ziehen nur ein Textvergleich – nie das
+    Dateisystem fragen: das geschieht bei jeder Mausbewegung, und ein beschäftigtes
+    Laufwerk (OneDrive lädt gerade eine Datei, Netzwerk) liesse das Fenster einfrieren.
+    Über Verknüpfungen hinweg prüft der Kopiervorgang selbst (im Hintergrund)."""
+    return dest.equal(f) or dest.has_prefix(f)
 
 
 def _fs(gfile):
@@ -186,9 +190,16 @@ def _fs(gfile):
         return None      # Link aus dem Browser: nie das gleiche Laufwerk (und keine
                          # blockierende Netzabfrage bei jeder Mausbewegung)
     if uri not in _fs_cache:
+        # im Hintergrund fragen (beschäftigte Laufwerke liessen sonst das Fenster
+        # einfrieren); bis zur Antwort gilt „anderes Laufwerk“ = kopieren
         if len(_fs_cache) > 200:
             _fs_cache.clear()
-        _fs_cache[uri] = fileops._fs_id(gfile)
+        _fs_cache[uri] = None
+
+        def work(g=gfile, u=uri):
+            fid = fileops._fs_id(g)
+            GLib.idle_add(lambda: _fs_cache.__setitem__(u, fid) or False)
+        threading.Thread(target=work, name="filefenster-fs", daemon=True).start()
     return _fs_cache[uri]
 
 

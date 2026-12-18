@@ -1,5 +1,12 @@
 # Änderungen
 
+## 1.2.4
+
+- Enthalten: FileFenster 0.16.4.
+  - Ziehen von Dateien friert nicht mehr ein, wenn OneDrive gerade beschäftigt ist.
+  - Schreibvorgänge auf Wechseldatenträgern (z. B. USB-Sticks) werden sofort zurückgeschrieben.
+  - Auswahlrahmen: In der Detailansicht lassen sich Dateien wieder durch Aufziehen eines Rahmens aus der freien Fläche auswählen.
+
 ## 1.2.3
 
 - Enthalten: PWA-Tray 1.1.2. Teams wird mit neueren Edge-Versionen (ab etwa 159) wieder erkannt: Edge benennt die Fenster von Web-Apps neu, PWA-Tray fand Teams deshalb nicht mehr (kein Tray-Symbol, das ✕ beendete Teams). Erkannt wird jetzt über die App-ID.

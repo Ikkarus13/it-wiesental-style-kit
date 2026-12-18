@@ -631,6 +631,20 @@ class _Job(threading.Thread):
         return max(0.0, min(1.0, f))
 
     # -- im Thread ------------------------------------------------------
+    flush_dir = None
+
+    def _flush(self):
+        """Wie Windows bei USB-Sticks („Schnelles Entfernen“): erst fertig melden,
+        wenn die Daten wirklich auf dem Datenträger sind – sonst fehlen sie, wenn
+        der Stick gleich danach gezogen wird."""
+        if not self.flush_dir:
+            return
+        self.current = "Daten werden auf den Datenträger geschrieben …"
+        try:
+            _sync_dir(self.flush_dir)
+        except Exception as exc:
+            print("[filefenster] Schreiben auf den Datenträger:", exc)
+
     def _checkpoint(self):
         if not self._go.is_set():
             self._go.wait()
@@ -724,6 +738,7 @@ class TransferJob(_Job):
             if not _cancelled(exc):
                 self._err(self.dest, exc)
         finally:
+            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 
@@ -970,6 +985,7 @@ class DeleteJob(_Job):
             if not _cancelled(exc):
                 self._err(self.files[0], exc)
         finally:
+            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 
@@ -980,9 +996,61 @@ class DeleteJob(_Job):
 _running = set()
 
 
+def removable_dir(gfile):
+    """Ordner auf einem Wechseldatenträger (USB-Stick, SD-Karte) oder None.
+    Nur im Hauptthread aufrufen (Volume-Monitor)."""
+    if gfile is None or not gfile.get_uri().startswith("file:"):
+        return None
+    path = gfile.get_path()
+    # Wechseldatenträger hängt udisks unter /media bzw. /run/media ein – alles andere
+    # (auch OneDrive/Netzwerk im Home) gar nicht erst abfragen: kann hängen
+    if not path or not path.startswith(("/media/", "/run/media/", "/mnt/")):
+        return None
+    while path and not os.path.isdir(path):      # Datei/gelöscht: nächster Ordner darüber
+        path = os.path.dirname(path)
+    if not path:
+        return None
+    try:
+        mount = Gio.File.new_for_path(path).find_enclosing_mount(None)
+    except GLib.Error:
+        return None                              # z. B. die Systemplatte
+    drive = mount.get_drive() if mount is not None else None
+    removable = mount is not None and (mount.can_eject() or (
+        drive is not None and (drive.is_removable() or drive.is_media_removable())))
+    return path if removable else None
+
+
+def _sync_dir(path):
+    """Alles Gepufferte dieses Dateisystems jetzt auf den Datenträger schreiben."""
+    import ctypes
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        ctypes.CDLL(None, use_errno=True).syncfs(fd)
+    finally:
+        os.close(fd)
+    # NTFS über FUSE (ntfs-3g) landet nach syncfs erst im Puffer des Geräts –
+    # sync() schreibt auch den (nur bei Wechseldatenträgern, also selten)
+    os.sync()
+
+
+def _flush_target(job):
+    for g in (getattr(job, "zip", None), getattr(job, "dest", None)):
+        if g is not None:
+            return g
+    if getattr(job, "targets", None):
+        return job.targets[0].get_parent()
+    if getattr(job, "files", None):
+        return job.files[0].get_parent()
+    return None
+
+
 def _start(job, parent):
     """Vorgang starten. Die Anwendung bleibt bis zum Ende am Leben (auch wenn
     alle Explorer-Fenster geschlossen werden) – wie unter Windows."""
+    try:    # Linux schreibt sonst erst Sekunden später auf den Stick (Windows sofort)
+        job.flush_dir = removable_dir(_flush_target(job))
+    except Exception as exc:
+        print("[filefenster] Wechseldatenträger:", exc)
     _running.add(job)
     app = Gio.Application.get_default()
     if app is not None:

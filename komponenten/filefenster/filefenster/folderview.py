@@ -825,6 +825,8 @@ class FolderView(Gtk.Box):
         cloudstatus.connect(self._on_cloud_changed)
         self._rpress = None
         self._lpress = None          # Drücken auf Mehrfachauswahl (Ziehen oder Klick)
+        self._band = None            # eigener Auswahlrahmen (Detailansicht, freie Fläche)
+        self._band_timer = 0
         self._swallowed_at = 0
         self._press_path = None
         self._drag_button = 1
@@ -1977,6 +1979,8 @@ class FolderView(Gtk.Box):
         path = gf.get_path()
         if not tp and (not path or not thumbnailable(mime)):
             return None
+        if not tp and self._cloud_folder and self._cloud_state(key) == "cloud":
+            return None     # OneDrive „nur online“: für ein Vorschaubild nicht herunterladen
         if not tp and mime not in _pixbuf_mimes() and size < 48:
             return None
         mt = mtime_of(info)
@@ -2574,11 +2578,15 @@ class FolderView(Gtk.Box):
                 widget.grab_focus()
                 return True
             if path is None:
-                if not state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+                keep = bool(state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK))
+                if not keep:
                     self.select_none()
                 widget.grab_focus()
                 if widget is self.tree:
-                    return True  # leere Fläche: nicht die Zeile daneben wählen
+                    # leere Fläche: nicht die Zeile daneben wählen – aber wie Windows
+                    # einen Auswahlrahmen aufziehen (GTK kann das hier nicht)
+                    self._band_start(event, keep)
+                    return True
             return False
         if event.button == 2:
             if path is not None:
@@ -2647,6 +2655,9 @@ class FolderView(Gtk.Box):
     def _on_button_release(self, widget, event):
         if widget is self.tree and event.window != self.tree.get_bin_window():
             return False        # Spaltenköpfe/Spaltengrenzen: Loslassen gehört GTK
+        if widget is self.tree and event.button == 1 and self._band is not None:
+            self._band_end()
+            return True
         if event.button == 1 and self._click_open is not None:
             co, self._click_open = self._click_open, None
             moved = widget.drag_check_threshold(int(co[1]), int(co[2]), int(event.x), int(event.y))
@@ -2672,6 +2683,13 @@ class FolderView(Gtk.Box):
         return False
 
     def _on_rdrag_motion(self, widget, event):
+        if self._band is not None and widget is self.tree:
+            if not event.state & Gdk.ModifierType.BUTTON1_MASK:
+                self._band_end()        # Loslassen ging verloren
+                return False
+            self._band["ptr"] = (event.x, event.y)
+            self._band_update()
+            return True
         lp = self._lpress
         if lp is not None and lp[0] is widget and event.state & Gdk.ModifierType.BUTTON1_MASK:
             if not widget.drag_check_threshold(int(lp[1]), int(lp[2]), int(event.x), int(event.y)):
@@ -2716,7 +2734,100 @@ class FolderView(Gtk.Box):
         self._drop_path = hit.data if hit is not None else None
         self._view().queue_draw()
 
+    # -- Auswahlrahmen aus der freien Fläche (Detailansicht) -------------------
+    def _band_start(self, event, keep):
+        tx, ty = self.tree.convert_bin_window_to_tree_coords(int(event.x), int(event.y))
+        self._band = {"x0": tx, "y0": ty, "ptr": (event.x, event.y), "active": False,
+                      "base": set(self._selected_keys()) if keep else set(), "last": None}
+
+    def _band_tree_point(self):
+        bx, by = self._band["ptr"]
+        return self.tree.convert_bin_window_to_tree_coords(int(bx), int(by))
+
+    def _band_update(self):
+        b = self._band
+        if b is None:
+            return False
+        x1, y1 = self._band_tree_point()
+        if not b["active"]:
+            if abs(x1 - b["x0"]) < 4 and abs(y1 - b["y0"]) < 4:
+                return False
+            b["active"] = True
+        b["x1"], b["y1"] = x1, y1
+        model = self.tree.get_model()
+        keys = set(b["base"])
+        n = model.iter_n_children(None) if model is not None else 0
+        if n:
+            area = self.tree.get_background_area(Gtk.TreePath(0), None)
+            top = self.tree.convert_bin_window_to_tree_coords(0, area.y)[1]
+            h = max(1, area.height)
+            lo, hi = sorted((b["y0"], y1))
+            i0, i1 = max(0, int((lo - top) // h)), min(n - 1, int((hi - top) // h))
+            for i in range(i0, i1 + 1):
+                k = model[i][COL_KEY]
+                if k:
+                    keys.add(k)
+        if keys != b["last"]:
+            b["last"] = keys
+            self._select_keys(list(keys), scroll=False)
+        # am Rand: mitscrollen (wie Windows)
+        _bx, by = b["ptr"]
+        vis = self.tree.get_visible_rect()
+        d = -1 if by < 12 else 1 if by > vis.height - 12 else 0
+        if d and not self._band_timer:
+            self._band_timer = GLib.timeout_add(40, self._band_scroll)
+        self.tree.queue_draw()
+        return False
+
+    def _band_scroll(self):
+        b = self._band
+        if b is None:
+            self._band_timer = 0
+            return False
+        _bx, by = b["ptr"]
+        vis = self.tree.get_visible_rect()
+        d = -1 if by < 12 else 1 if by > vis.height - 12 else 0
+        if not d:
+            self._band_timer = 0
+            return False
+        adj = self.tree.get_vadjustment()
+        adj.set_value(max(adj.get_lower(), min(adj.get_upper() - adj.get_page_size(),
+                                               adj.get_value() + d * 18)))
+        self._band_update()
+        return True
+
+    def _band_end(self):
+        if self._band_timer:
+            GLib.source_remove(self._band_timer)
+            self._band_timer = 0
+        self._band = None
+        self.tree.queue_draw()
+
+    def _draw_band(self, cr):
+        b = self._band
+        if b is None or not b["active"]:
+            return
+        x0, y0 = self.tree.convert_tree_to_widget_coords(int(b["x0"]), int(b["y0"]))
+        x1, y1 = self.tree.convert_tree_to_widget_coords(int(b["x1"]), int(b["y1"]))
+        hdr = self.tree.convert_bin_window_to_widget_coords(0, 0)[1]
+        cr.save()
+        cr.rectangle(0, hdr, self.tree.get_allocated_width(), self.tree.get_allocated_height() - hdr)
+        cr.clip()
+        acc = Gdk.RGBA()
+        acc.parse(theme.P["accent"])
+        x, y, w, h = min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)
+        cr.set_source_rgba(acc.red, acc.green, acc.blue, 0.25)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+        cr.set_source_rgba(acc.red, acc.green, acc.blue, 0.9)
+        cr.set_line_width(1)
+        cr.rectangle(x + 0.5, y + 0.5, max(0, w - 1), max(0, h - 1))
+        cr.stroke()
+        cr.restore()
+
     def _draw_drop(self, view, cr):
+        if view is self.tree and self._band is not None:
+            self._draw_band(cr)
         p = self._drop_path
         if p is None or view is not self._view() or view.get_model() is None:
             return False
@@ -3865,6 +3976,9 @@ class FolderView(Gtk.Box):
     # ======================================================================
     def _on_destroy(self, *_a):
         self._destroyed = True
+        if self._band_timer:
+            GLib.source_remove(self._band_timer)
+            self._band_timer = 0
         if self._hover_timer:
             GLib.source_remove(self._hover_timer)
             self._hover_timer = 0
