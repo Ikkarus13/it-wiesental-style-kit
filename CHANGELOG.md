@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.2.5
+
+- Enthalten: Cloud Sync 2.6.0 (offline keine Fehlermeldungen mehr, nur das Leistensymbol zeigt «Offline»; sobald wieder Internet da ist, wird sofort neu verbunden).
+
 ## 1.2.4
 
 - Enthalten: FileFenster 0.16.4.

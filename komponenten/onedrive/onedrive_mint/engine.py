@@ -15,7 +15,7 @@ import threading
 import time
 
 from . import config, folders, graph, hangguard, indexer, mimefix, rclone, states, thumbs
-from . import marke
+from . import marke, netstate
 
 POLL_SECONDS = 2
 HANG_CHECK_SECONDS = 15
@@ -140,6 +140,9 @@ class Engine:
         self._fs_cond = threading.Condition()
         self._sleep_guard = None
         self._hang = hangguard.HangGuard()
+        # Engine wird im Hauptthread angelegt -> Netzwerksignale kommen in der Hauptschleife an
+        netstate.setup()
+        netstate.on_change(self._on_network)
         self._hang_lock = threading.Lock()
         self._unsticking = set()     # Konten, deren Laufwerk gerade neu eingehaengt wird
 
@@ -208,7 +211,7 @@ class Engine:
               f"{'abgebrochen' if ok else 'NICHT abgebrochen'} "
               f"({'vor Standby' if before_sleep else 'Ueberwachung'}); wartend: {', '.join(stuck)}",
               flush=True)
-        if not before_sleep:
+        if not before_sleep and netstate.online():
             self.on_notify(rt.account.label, f"{marke.NAME}: Die Verbindung reagierte nicht mehr und wird neu "
                            "verbunden. Laufende Zugriffe auf das Laufwerk wurden abgebrochen.",
                            "info")
@@ -294,6 +297,14 @@ class Engine:
         rt.mount = rclone.Mount(self.binary, rt.account, self.settings, self._mount_event)
         rt.mount.start()
 
+    def _on_network(self, online):
+        """Netz wieder da: wartende Konten sofort verbinden statt auf den naechsten Versuch."""
+        if online:
+            for rt in self.runtimes.values():
+                if rt.mount:
+                    rt.mount.wake()
+        self.on_status()
+
     def _mount_event(self, acc_id, kind, text):
         rt = self.runtimes.get(acc_id)
         if not rt:
@@ -309,6 +320,10 @@ class Engine:
             self.queue_pinned_rescan(rt)
             self.start_thumb_scan(rt)
             self.backup.on_mounted(rt)
+        elif kind == "offline" or (kind == "error" and netstate.is_network_error(text)):
+            # Kein Netz bzw. Microsoft nicht erreichbar: keine Meldung, nur das Symbol
+            rt.status, rt.error = "offline", ""
+            self._write_state()
         elif kind == "error":
             rt.status, rt.error = "error", text
             self.on_notify(rt.account.label, text, "error")
@@ -836,8 +851,8 @@ class Engine:
         except rclone.RcError:
             try:
                 st = m.call("vfs/stats")
-            except rclone.RcError as e:
-                rt.status, rt.error = "offline", str(e)
+            except rclone.RcError:
+                rt.status, rt.error = "offline", ""
                 return old_status != rt.status
             q = [{"name": "", "uploading": True}] * st.get("diskCache", {}).get("uploadsQueued", 0)
         try:
@@ -880,6 +895,9 @@ class Engine:
                     # Upload abgebrochen, weil die Datei waehrenddessen geaendert wurde –
                     # rclone laedt automatisch die neue Fassung hoch. Kein Fehler.
                     continue
+                if netstate.is_network_error(t["error"]):
+                    # Netzunterbruch: rclone versucht es selbst erneut – kein Problem melden
+                    continue
                 rt.errors[name] = t["error"]
                 rt.error_times[name] = time.time()
                 self._add_activity(Activity(rt.account.id, name, "error", t.get("size", 0),
@@ -910,7 +928,8 @@ class Engine:
         if rt.status in ("ok", "syncing", "offline", "error"):
             if q or rt.transfers or rt.hydrating:
                 rt.status = "syncing"
-            elif _looks_offline(last_error) and stats.get("errors"):
+            elif not netstate.online() or (netstate.is_network_error(last_error)
+                                           and stats.get("errors")):
                 rt.status = "offline"
             else:
                 rt.status = "ok"
@@ -1181,10 +1200,15 @@ class Engine:
         if self._paused():
             return "paused", "Synchronisierung angehalten"
         errors = [rt for rt in rts if rt.status == "error"]
+        auth = [rt for rt in errors if rt.error == rclone.AUTH_EXPIRED]
+        if auth:
+            return "error", auth[0].error
+        if not netstate.online():
+            return "offline", "Offline – verbindet automatisch, sobald wieder Internet da ist"
         if errors:
             return "error", errors[0].error or "Fehler bei der Synchronisierung"
         if any(rt.status == "offline" for rt in rts):
-            return "offline", "Keine Verbindung"
+            return "offline", "Keine Verbindung zu Microsoft – wird automatisch erneut versucht"
         if any(rt.status == "starting" for rt in rts):
             return "syncing", "Verbindung wird hergestellt …"
         uploads = sum(len(rt.queue) for rt in rts)
@@ -1243,12 +1267,6 @@ def _mtime(path):
         return os.stat(path).st_mtime
     except OSError:
         return 0
-
-
-def _looks_offline(err):
-    err = (err or "").lower()
-    return any(s in err for s in ("no such host", "network is unreachable", "dial tcp",
-                                  "connection refused", "i/o timeout", "tls handshake"))
 
 
 def human_size(n):

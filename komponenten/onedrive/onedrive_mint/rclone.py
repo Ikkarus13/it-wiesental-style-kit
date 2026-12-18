@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import config
+from . import config, netstate
 
 MIN_VERSION = (1, 63)
 
@@ -396,6 +396,7 @@ class Mount:
         self.meta_dir = ""
         self.error = ""
         self._stop = threading.Event()
+        self._wake = threading.Event()    # Netz wieder da -> Wartezeit abbrechen
         self._thread = None
         self._restarts = 0
         self._nonempty = 0       # Fehlversuche, weil kurz vor dem Einhaengen etwas angelegt wurde
@@ -409,8 +410,18 @@ class Mount:
                                         name=f"mount-{self.account.id}")
         self._thread.start()
 
+    def wake(self):
+        """Wartezeit bis zum naechsten Verbindungsversuch abbrechen (Netz ist wieder da)."""
+        self._restarts = 0
+        self._wake.set()
+
+    def _pause(self, seconds):
+        self._wake.wait(seconds)
+        self._wake.clear()
+
     def stop(self, timeout=15):
         self._stop.set()
+        self._wake.set()
         p = self.proc
         if p and p.poll() is None:
             p.send_signal(signal.SIGTERM)
@@ -482,6 +493,12 @@ class Mount:
 
     def _supervise(self):
         while not self._stop.is_set():
+            if not netstate.online():
+                # Offline: gar nicht erst versuchen. Nur das Symbol zeigt „Offline“; sobald das
+                # Netz zurueck ist, weckt die Engine uns (wake), spaetestens nach einer Minute.
+                self.on_event(self.account.id, "offline", "")
+                self._pause(60)
+                continue
             try:
                 self._prepare_mountpoint()
                 args = self._args()
@@ -518,10 +535,18 @@ class Mount:
                 self._nonempty += 1
                 self._stop.wait(1)
                 continue
-            self.error = error or "rclone wurde unerwartet beendet"
-            self.on_event(self.account.id, "error", self.error)
             if is_stale_mount(self.account.real_path) or is_mounted(self.account.real_path):
                 unmount(self.account.real_path)
+            if error != AUTH_EXPIRED and (netstate.is_network_error(error)
+                                          or not netstate.online()):
+                # Kein Netz bzw. Microsoft nicht erreichbar: kein Fehler, nur „Offline“.
+                self.error = ""
+                self.on_event(self.account.id, "offline", error)
+                self._restarts += 1
+                self._pause(min(60, 5 * 2 ** min(self._restarts, 4)))
+                continue
+            self.error = error or "rclone wurde unerwartet beendet"
+            self.on_event(self.account.id, "error", self.error)
             if self.error == AUTH_EXPIRED:
                 # Nicht alle paar Minuten mit dem widerrufenen Token anklopfen (sieht in den
                 # Entra-Anmeldeprotokollen wie ein gestohlenes Token aus): warten, bis sich der
@@ -529,7 +554,7 @@ class Mount:
                 self._stop.wait()
                 break
             self._restarts += 1
-            self._stop.wait(min(300, 5 * 2 ** min(self._restarts, 6)))
+            self._pause(min(300, 5 * 2 ** min(self._restarts, 6)))
         self.on_event(self.account.id, "stopped", "")
 
     def _wait_ready(self):

@@ -17,7 +17,7 @@ import subprocess
 import threading
 import time
 
-from . import config, rclone
+from . import config, netstate, rclone
 
 KNOWN = {
     "desktop": {"xdg": "DESKTOP", "label": "Desktop", "icon": "user-desktop",
@@ -421,7 +421,9 @@ class FolderBackup:
             self.engine.on_status()
 
     def _desktop_cycle(self):
-        rt = self._rt()
+        rt = self.engine.runtimes.get(self.account_id())
+        if not netstate.online() or not rt or not (rt.mount and rt.mount.running):
+            return   # offline/nicht verbunden: still warten, naechster Durchlauf gleicht ab
         state = self.state
         f = state["folders"]["desktop"]
         local, target = f["local"], os.path.join(rt.account.mount_path, f["remote"])
@@ -433,6 +435,8 @@ class FolderBackup:
         self._save(state)
         self._write_hidden(local)
         ok, msg = self._bisync(rt, local, f"{rt.account.remote}{f['remote']}")
+        if not ok and netstate.is_network_error(msg):
+            return   # Netzunterbruch waehrend des Abgleichs: kein Problem melden
         if not ok and "--resync" in msg:
             ok, msg = self._bisync(rt, local, f"{rt.account.remote}{f['remote']}", resync=True)
         if ok and not errs:
