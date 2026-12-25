@@ -58,8 +58,9 @@ Neue Versionen kommen nur mit einem neuen Kit-Release:
   neue Version per Benachrichtigung; «Aktualisieren» öffnet die Verwaltung.
 - Die Verwaltung (`--verwalten`) zeigt den Stand und den Knopf «Jetzt aktualisieren»: Paket und
   `.sha256` laden, prüfen, entpacken, dann `installer/main.py --aktualisieren` des neuen Pakets.
-- Scheitert dabei ein Teil, steht er in `installiert.json` unter `unvollstaendig`; die Verwaltung bietet
-  dieselbe Version dann weiter an.
+- Scheitert dabei ein Teil oder wurde er nicht mitinstalliert (`--nur`, abgewählt), steht er in
+  `installiert.json` unter `unvollstaendig`; die Verwaltung bietet dieselbe Version dann weiter an,
+  eine Benachrichtigung gibt es dafür nicht.
 - `--aktualisieren` erneuert alle installierten Komponenten; Design-Wahl, Leiste, Browser und
   Web-Apps bleiben, wie sie sind. Braucht die neue Version zusätzliche Systempakete, fragt pkexec.
 
@@ -86,6 +87,10 @@ dessen Updates erhalten – immer alle Schlüssel setzen, auch leere `client_id`
 
 ## Paket und Release
 
+Vor dem Release die neuen Versionen der Werkzeuge übernehmen. Startklar muss neuer als 0.4.1 sein:
+Ältere Versionen setzen beim Entfernen die ganze Leiste zurück; `release.sh` bricht damit ab.
+Es lässt ausserdem `dev/test_installer.py` laufen und bricht bei einem Fehler vor Tag und Push ab.
+
 ```bash
 ./tools/paket_bauen.sh          # dist/<name>-<VERSION>.tar.gz aus dem committeten Stand
 ./tools/release.sh 1.3.0        # VERSION, Paket, Tag, GitHub-Release (CHANGELOG-Abschnitt nötig)
@@ -99,7 +104,7 @@ Version – dieser Link eignet sich für die Homepage.
 ## Testen
 
 `dev/test_installer.py` prüft Leiste, Entfernen, Design, Status und Updates ohne Fenster in einem
-eigenen Test-HOME – vor jedem Release laufen lassen.
+eigenen Test-HOME.
 
 Oberfläche: nur auf einem Testbildschirm mit Test-HOME und eigenem D-Bus, z. B.
 `WST_TROCKEN=1 DISPLAY=:99 dev/gui_bilder.py AUSGABE --installieren`

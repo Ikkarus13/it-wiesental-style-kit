@@ -4,6 +4,7 @@
 Läuft ohne Fenster in einem eigenen Test-HOME, mit Einstellungen nur im Speicher
 (GSETTINGS_BACKEND=memory) und ohne Systemteil (WST_TROCKEN=1).
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from installer import ablauf, aktualisierung, entfernen, leiste  # noqa: E402
 
+STARTKLAR = os.path.join(ablauf.KOMP_ORDNER, "startklar", "tools", "leiste.py")
 START = ["panel1:left:0:menu@cinnamon.org:1", "panel1:left:1:grouped-window-list@cinnamon.org:2",
          "panel1:right:0:systray@cinnamon.org:3"]
 
@@ -80,6 +82,36 @@ class Leiste(Basis):
         self.assertIn("panel1:left:1:grouped-window-list@cinnamon.org:2", a)
         self.assertTrue(any("tray-collapse@sascha" in x for x in a))
         self.assertIn("panel1:right:9:weather@mockturtl:20", a)
+
+    @unittest.skipIf('set_strv("enabled-applets", old)' in lesen(STARTKLAR),
+                     "Startklar im Kit setzt noch die ganze Leiste zurück")
+    def test_mit_startklar_alles_entfernen(self):
+        spec = importlib.util.spec_from_file_location("startklar_leiste", STARTKLAR)
+        sk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sk)
+        wetter = "panel1:right:9:weather@mockturtl:20"
+        for folge in (("startklar", "design"), ("design", "startklar")):
+            with self.subTest(folge=folge), mock.patch.object(sk, "settings", lambda: self.s):
+                self.s.set_strv("enabled-applets", START)
+                schreiben(self.sicherung, "\n".join(START) + "\n")
+                leiste.mittig(self.sicherung)
+                sk.replace(os.path.join(HEIM, "startklar.txt"))
+                self.s.set_strv("enabled-applets", self.applets() + [wetter])
+                for teil in folge:
+                    if teil == "design":
+                        leiste.wiederherstellen(self.sicherung)
+                    else:
+                        sk.restore(os.path.join(HEIM, "startklar.txt"))
+                self.assertEqual(self.applets(), START + [wetter])
+
+    def test_cinnvii_menue(self):
+        start = [a.replace("menu@cinnamon.org", "CinnVIIStarkMenu@NikoKrause") for a in START]
+        self.s.set_strv("enabled-applets", start)
+        schreiben(self.sicherung, "\n".join(start) + "\n")
+        leiste.mittig(self.sicherung)
+        self.assertIn("panel1:center:0:CinnVIIStarkMenu@NikoKrause:1", self.applets())
+        leiste.wiederherstellen(self.sicherung)
+        self.assertEqual(self.applets(), start)
 
     def test_selbst_verschobenes_bleibt(self):
         self.s.set_strv("enabled-applets", [a.replace("center:1", "right:7") for a in self.applets()])
@@ -200,6 +232,19 @@ class Design(Basis):
         self.assertEqual(werte, vorher)
 
 
+    def test_farbschema_ohne_gesicherten_wert(self):
+        schreiben(os.path.join(ablauf.ZIEL, "design-vorher.txt"),
+                  "org.cinnamon.desktop.interface gtk-theme Mint-Y\n")
+        with mock.patch.object(ablauf, "_gs_set") as setzen, \
+                mock.patch.object(ablauf, "_gs_reset") as standard:
+            entfernen._design()
+            entfernen._design()             # zweites Mal: ohne Sicherung nichts anfassen
+        setzen.assert_called_once_with("org.cinnamon.desktop.interface", "gtk-theme", "Mint-Y",
+                                       optional=True)
+        self.assertEqual({c.args for c in standard.call_args_list}, set(ablauf._FARBSCHEMA_KEYS))
+        self.assertEqual(standard.call_count, 2)
+
+
 class Status(Basis):
     def test_volle_platte(self):
         ablauf.json_schreiben(ablauf.STATUS, {"a": 1})
@@ -217,17 +262,18 @@ class Status(Basis):
 
 class Update(Basis):
     """Ein Update, bei dem ein Teil scheitert, wird weiter angeboten."""
-    def aktualisieren(self, skript):
+    def aktualisieren(self, skript, *optionen):
         quelle = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         shutil.rmtree(self.paket, ignore_errors=True)
         for d in ("installer", "branding"):
             shutil.copytree(os.path.join(quelle, d), os.path.join(self.paket, d),
                             ignore=shutil.ignore_patterns("__pycache__"))
         schreiben(self.paket + "/VERSION", "99.0.0\n")
-        schreiben(self.paket + "/komponenten/manifest.json", '{"emoji-panel": {"version": "9"}}')
+        schreiben(self.paket + "/komponenten/manifest.json",
+                  '{"emoji-panel": {"version": "9"}, "startklar": {"version": "9"}}')
         schreiben(self.paket + "/komponenten/emoji-panel/installieren.sh", skript)
         return subprocess.run([sys.executable, "-B", self.paket + "/installer/main.py",
-                               "--aktualisieren"], stdin=subprocess.DEVNULL,
+                               *(optionen or ("--aktualisieren",))], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True)
 
     def pruefen(self, version="99.0.0"):
@@ -255,6 +301,31 @@ class Update(Basis):
         self.assertIn("ist jetzt auf Version 99.0.0", p.stdout)
         self.assertEqual(ablauf.unvollstaendig(), [])
         self.assertIsNone(self.pruefen())
+
+    def test_nur_einzelne_teile(self):
+        """Neueres Paket mit --nur: Der Rest bleibt in der Verwaltung angeboten, ohne Meldung."""
+        ablauf.json_schreiben(ablauf.STATUS, {"komponenten": {"emoji-panel": "1", "startklar": "1"}})
+        p = self.aktualisieren("exit 0\n", "--nur", "emoji-panel")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(ablauf.unvollstaendig(), ["startklar"])
+        info = self.pruefen()
+        self.assertTrue(info["wiederholen"])
+        with mock.patch.object(aktualisierung, "pruefen", return_value=info), \
+                mock.patch.object(aktualisierung, "_melden") as melden:
+            self.assertFalse(aktualisierung._update_melden())
+        melden.assert_not_called()
+        entfernen.entfernen("startklar")
+        self.assertIsNone(self.pruefen())
+
+    def test_installer_kopie_bleibt_bei_fehler(self):
+        ziel = os.path.join(ablauf.ZIEL, "installer")
+        schreiben(ziel + "/main.py", "alt")
+        with mock.patch("shutil.copytree", side_effect=OSError("Platte voll")):
+            self.assertRaises(OSError, ablauf._ordner_tauschen, ablauf.HIER, ziel)
+        self.assertEqual(lesen(ziel + "/main.py"), "alt")
+        ablauf._ordner_tauschen(ablauf.HIER, ziel)
+        self.assertIn("Style Kit", lesen(ziel + "/main.py"))
+        self.assertEqual(os.listdir(ablauf.ZIEL), ["installer"])
 
     def test_suche_wartet_auf_netz(self):
         info = {"version": "99.0.0", "wiederholen": False}

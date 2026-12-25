@@ -591,7 +591,7 @@ class Assistent(Gtk.Window):
         elif not info:
             self.upd_label.set_text(f"Version {v} – auf dem neuesten Stand.")
         else:
-            self.upd_label.set_text(f"Version {info['version']} ist noch nicht vollständig installiert."
+            self.upd_label.set_text(f"Einige Teile sind noch nicht auf dem Stand von Version {info['version']}."
                                     if info["wiederholen"] else
                                     f"Version {info['version']} ist verfügbar (installiert: {v}).")
             self.upd_btn.connect("clicked", lambda *_: self._update_starten(info))

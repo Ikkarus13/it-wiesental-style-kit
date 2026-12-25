@@ -41,6 +41,7 @@ def _protokoll(kid, zeilen):
 
 def _design():
     sicherung = os.path.join(Z, "design-vorher.txt")
+    offen = set(ablauf._FARBSCHEMA_KEYS)
     try:
         with open(sicherung, encoding="utf-8") as f:
             for zeile in f:
@@ -50,6 +51,9 @@ def _design():
                     if wert.startswith('"'):     # sonst ältere Sicherung mit blankem Wert
                         wert = json.loads(wert)
                     ablauf._gs_set(teile[0], teile[1], wert, optional=True)
+                    offen.discard((teile[0], teile[1]))
+        for schema, key in offen:            # ältere Sicherungen kennen das Farbschema nicht
+            ablauf._gs_reset(schema, key)
         os.unlink(sicherung)
     except (OSError, ValueError):
         pass

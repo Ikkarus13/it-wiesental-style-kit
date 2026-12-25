@@ -2,8 +2,8 @@
 
 ## Unveröffentlicht
 
-- Entfernen von «Design» setzt nur noch Startknopf und Fensterliste an ihren alten Platz. Andere Applets und ihre Einstellungen bleiben in der Leiste. Auch das Farbschema (hell/dunkel für andere Programme) wird zurückgestellt.
-- Scheitert bei einem Update ein Teil oder wird die Passwortabfrage abgebrochen, bietet die Verwaltung das Update weiter an, statt «auf dem neuesten Stand» zu melden.
+- Entfernen von «Design» setzt nur noch Startknopf und Fensterliste an ihren alten Platz. Andere Applets und ihre Einstellungen bleiben in der Leiste. Auch das Farbschema (hell/dunkel für andere Programme) wird zurückgestellt; wurde «Design» mit einer früheren Kit-Version installiert, auf den Standardwert.
+- Scheitert bei einem Update ein Teil oder wird die Passwortabfrage abgebrochen, bietet die Verwaltung das Update weiter an, statt «auf dem neuesten Stand» zu melden. Dasselbe gilt, wenn mit einem neueren Paket nur einzelne Komponenten installiert wurden.
 - Scheitert das Entfernen einer Komponente, bleibt sie eingetragen und lässt sich erneut entfernen; der Grund wird angezeigt.
 - Veränderte oder fremde Designs in `~/.themes` werden bei Installation und Update nicht mehr überschrieben, sondern als «Name.vorher-Datum» behalten. Liegt ein Design aus einer früheren Kit-Version dort, entsteht dabei einmalig ebenfalls eine solche Kopie.
 - Hängende Installationsschritte werden nach Ablauf des Zeitlimits wirklich beendet.

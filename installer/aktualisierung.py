@@ -63,8 +63,8 @@ def _get(url, accept="application/vnd.github+json", timeout=20):
 
 
 def pruefen():
-    """Neuestes Release, wenn es neuer ist als die installierte Version oder wenn deren
-    Installation unvollständig geblieben ist, sonst None."""
+    """Neuestes Release, wenn es neuer ist als die installierte Version oder wenn einzelne Teile
+    noch nicht auf deren Stand sind («wiederholen», nur in der Verwaltung), sonst None."""
     if not REPO and not os.environ.get("WST_UPDATE_API"):
         raise Fehler("Für dieses Kit ist keine Update-Quelle eingerichtet.")
     try:

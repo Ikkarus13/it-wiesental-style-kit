@@ -502,14 +502,14 @@ class Installation:
             offen.discard("root")             # Systempakete sind vollständig
         offen |= {k for k, (ok, _) in self.ergebnisse.items()
                   if not ok and (k in komp or k == "root")}
+        # Mit einem neueren Paket nur einzelne Teile installiert: Der Rest ist noch alt
+        offen |= {k for k, v in komp.items() if m.get(k, {}).get("version", v) != v}
         status["unvollstaendig"] = sorted(offen)
         json_schreiben(STATUS, status)
         # Installer und Entfernen-Werkzeug für später behalten
         werkzeug = os.path.join(ZIEL, "installer")
         if os.path.realpath(HIER) != os.path.realpath(werkzeug):
-            if os.path.exists(werkzeug):
-                shutil.rmtree(werkzeug)
-            shutil.copytree(HIER, werkzeug, ignore=shutil.ignore_patterns("__pycache__"))
+            _ordner_tauschen(HIER, werkzeug)
             shutil.copytree(os.path.join(PAKET, "branding"), os.path.join(ZIEL, "branding"),
                             dirs_exist_ok=True)
             shutil.copy(os.path.join(PAKET, "VERSION"), os.path.join(ZIEL, "VERSION"))
@@ -577,6 +577,25 @@ def _ordner_hash(ordner):
     return h.hexdigest()
 
 
+def _ordner_tauschen(quelle, ziel):
+    """Ordner erst vollständig daneben kopieren, dann austauschen: Scheitert das Kopieren
+    (z. B. volle Platte), bleibt der bisherige unverändert."""
+    tmp = tempfile.mkdtemp(prefix=f".{os.path.basename(ziel)}-neu-", dir=os.path.dirname(ziel))
+    try:
+        neu, alt = os.path.join(tmp, "neu"), os.path.join(tmp, "alt")
+        shutil.copytree(quelle, neu, ignore=shutil.ignore_patterns("__pycache__"))
+        if os.path.lexists(ziel):
+            os.rename(ziel, alt)
+        try:
+            os.rename(neu, ziel)
+        except OSError:
+            if os.path.lexists(alt):
+                os.rename(alt, ziel)
+            raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _freier_name(pfad):
     n, frei = 1, pfad
     while os.path.lexists(frei):
@@ -617,6 +636,14 @@ def _gs_set(schema, key, wert, optional=False):
     return True
 
 
+def _gs_reset(schema, key):
+    s = _schema(schema, key)
+    if s:
+        from gi.repository import Gio
+        s.reset(key)
+        Gio.Settings.sync()
+
+
 def _deb_installiert(paket):
     p = subprocess.run(["dpkg-query", "-W", "-f=${Status}", paket],
                        capture_output=True, text=True)
@@ -636,7 +663,8 @@ def _rclone_ok():
 
 
 def unvollstaendig():
-    """Installierte Teile, die beim letzten Lauf gescheitert sind (dazu «root» = Systemteil)."""
+    """Installierte Teile, die nicht auf dem Stand des Kits sind, weil sie gescheitert sind oder
+    nicht mitinstalliert wurden (dazu «root» = Systemteil)."""
     try:
         with open(STATUS, encoding="utf-8") as f:
             status = json.load(f)

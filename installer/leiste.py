@@ -12,7 +12,7 @@ from gi.repository import Gio  # noqa: E402
 TRAY_COLLAPSE = "tray-collapse@sascha"
 TRAY_NACHBARN = ("xapp-status@cinnamon.org", "systray@cinnamon.org")
 FENSTERLISTE = "grouped-window-list@cinnamon.org"
-MENUS = ("startklar@sascha", "Cinnamenu@json", "menu@cinnamon.org")
+MENUS = ("startklar@sascha", "Cinnamenu@json", "menu@cinnamon.org", "CinnVIIStarkMenu@NikoKrause")
 
 
 def _settings():
