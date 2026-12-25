@@ -139,13 +139,36 @@ def mittig(sicherung):
 
 
 def wiederherstellen(sicherung):
+    """mittig() rückgängig machen: Nur Menü und Fensterliste gehen an ihren alten Platz.
+    Alle anderen Applets bleiben, auch seither hinzugefügte – Cinnamon löscht die
+    Einstellungen eines Applets, sobald es aus der Liste verschwindet."""
     s = _settings()
     try:
         with open(sicherung, encoding="utf-8") as f:
-            alt = [z.strip() for z in f if z.strip()]
+            alt = [p for p in (_parse(z.strip()) for z in f) if p]
     except OSError:
         return False
-    if s is not None and alt:
-        s.set_strv("enabled-applets", alt)
+    if s is None:
+        return True
+
+    def frueher(p):
+        # Startklar sitzt anstelle des alten Menüs: dann zählt dessen Platz
+        art = MENUS if p[3] in MENUS else (FENSTERLISTE,)
+        passend = [q for q in alt if q[0] == p[0] and q[3] in art]
+        return next((q for q in passend if q[3] == p[3]), passend[0] if passend else None)
+
+    applets = list(s.get_strv("enabled-applets"))
+    out = []
+    for a in applets:
+        p = _parse(a)
+        # nur, was noch in der Mitte steht – selbst Verschobenes bleibt, wo es ist
+        if p and p[1] == "center" and (p[3] in MENUS or p[3] == FENSTERLISTE):
+            q = frueher(p)
+            if q:
+                p[1], p[2] = q[1], q[2]
+                a = _join(p)
+        out.append(a)
+    if out != applets:
+        s.set_strv("enabled-applets", out)
         Gio.Settings.sync()
     return True

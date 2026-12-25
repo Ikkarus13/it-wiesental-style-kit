@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 from . import ablauf, leiste
 
@@ -12,12 +13,30 @@ Z = ablauf.ZIEL
 
 
 def _sh(kid, skript, *args):
+    """Deinstallations-Skript ausführen. Scheitert es, kommt eine Ausnahme – dann bleiben
+    Ordner und Eintrag erhalten, damit man es noch einmal versuchen kann."""
     pfad = os.path.join(Z, kid, skript)
     if not os.path.exists(pfad):
         return f"{skript} fehlt"
-    p = subprocess.run(["/bin/bash", pfad, *args], cwd=os.path.join(Z, kid),
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    return (p.stdout + p.stderr).strip()
+    zeilen = []
+    inst = ablauf.Installation(ablauf.Auswahl([]))
+    inst.melde = lambda art, *d: zeilen.append(d[0])
+    try:
+        inst.lauf(["/bin/bash", pfad, *args], cwd=os.path.join(Z, kid), timeout=300)
+    except ablauf.Abbruch as e:
+        _protokoll(kid, zeilen)
+        letzte = next((z for z in reversed(zeilen[1:]) if z.strip()), "")
+        raise ablauf.Abbruch(f"{skript}: {e}" + (f" {letzte.strip()}" if letzte else "")) from e
+    return "\n".join(zeilen[1:]).strip()      # ohne die Befehlszeile
+
+
+def _protokoll(kid, zeilen):
+    try:
+        with open(os.path.join(Z, "installation.log"), "a", encoding="utf-8") as f:
+            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} – {kid} entfernen: Fehler\n"
+                    + "\n".join(zeilen) + "\n")
+    except OSError:
+        pass
 
 
 def _design():
@@ -25,11 +44,14 @@ def _design():
     try:
         with open(sicherung, encoding="utf-8") as f:
             for zeile in f:
-                teile = zeile.split()
-                if len(teile) == 3:
-                    ablauf._gs_set(teile[0], teile[1], teile[2], optional=True)
+                teile = zeile.rstrip("\n").split(" ", 2)
+                if len(teile) == 3 and teile[2]:
+                    wert = teile[2]
+                    if wert.startswith('"'):     # sonst ältere Sicherung mit blankem Wert
+                        wert = json.loads(wert)
+                    ablauf._gs_set(teile[0], teile[1], wert, optional=True)
         os.unlink(sicherung)
-    except OSError:
+    except (OSError, ValueError):
         pass
     leiste.wiederherstellen(os.path.join(Z, "leiste-vorher.txt"))
     try:
@@ -72,6 +94,12 @@ AKTIONEN = {
 }
 
 
+def reihenfolge(ids):
+    """«design» zuletzt: Erst setzt Startklar das alte Menü wieder ein, dann kommt die Leiste
+    aus der Mitte zurück."""
+    return sorted(ids, key=lambda k: k == "design")
+
+
 def entfernen(kid):
     text = AKTIONEN[kid]()
     if kid != "design":
@@ -79,12 +107,11 @@ def entfernen(kid):
     try:
         with open(ablauf.STATUS, encoding="utf-8") as f:
             status = json.load(f)
-        status.get("komponenten", {}).pop(kid, None)
-        with open(ablauf.STATUS, "w", encoding="utf-8") as f:
-            json.dump(status, f, indent=2, ensure_ascii=False)
-        ablauf.verwaltet_schreiben(list(status.get("komponenten", {})))
     except (OSError, ValueError):
-        pass
+        return text
+    status.get("komponenten", {}).pop(kid, None)
+    ablauf.json_schreiben(ablauf.STATUS, status)
+    ablauf.verwaltet_schreiben(list(status.get("komponenten", {})))
     return text
 
 

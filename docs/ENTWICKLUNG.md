@@ -58,6 +58,8 @@ Neue Versionen kommen nur mit einem neuen Kit-Release:
   neue Version per Benachrichtigung; «Aktualisieren» öffnet die Verwaltung.
 - Die Verwaltung (`--verwalten`) zeigt den Stand und den Knopf «Jetzt aktualisieren»: Paket und
   `.sha256` laden, prüfen, entpacken, dann `installer/main.py --aktualisieren` des neuen Pakets.
+- Scheitert dabei ein Teil, steht er in `installiert.json` unter `unvollstaendig`; die Verwaltung bietet
+  dieselbe Version dann weiter an.
 - `--aktualisieren` erneuert alle installierten Komponenten; Design-Wahl, Leiste, Browser und
   Web-Apps bleiben, wie sie sind. Braucht die neue Version zusätzliche Systempakete, fragt pkexec.
 
@@ -96,7 +98,10 @@ Version – dieser Link eignet sich für die Homepage.
 
 ## Testen
 
-Nur auf einem Testbildschirm mit Test-HOME und eigenem D-Bus, z. B.
+`dev/test_installer.py` prüft Leiste, Entfernen, Design, Status und Updates ohne Fenster in einem
+eigenen Test-HOME – vor jedem Release laufen lassen.
+
+Oberfläche: nur auf einem Testbildschirm mit Test-HOME und eigenem D-Bus, z. B.
 `WST_TROCKEN=1 DISPLAY=:99 dev/gui_bilder.py AUSGABE --installieren`
 (`WST_TROCKEN=1` überspringt den Systemteil). `dev/gui_bilder.py` klickt den Assistenten
 durch und macht Bildschirmfotos (auch für die README).

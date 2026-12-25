@@ -591,8 +591,9 @@ class Assistent(Gtk.Window):
         elif not info:
             self.upd_label.set_text(f"Version {v} – auf dem neuesten Stand.")
         else:
-            self.upd_label.set_text(f"Version {info['version']} ist verfügbar "
-                                    f"(installiert: {v}).")
+            self.upd_label.set_text(f"Version {info['version']} ist noch nicht vollständig installiert."
+                                    if info["wiederholen"] else
+                                    f"Version {info['version']} ist verfügbar (installiert: {v}).")
             self.upd_btn.connect("clicked", lambda *_: self._update_starten(info))
             self.upd_btn.show()
         return False
@@ -735,7 +736,7 @@ class Assistent(Gtk.Window):
 
     def _ergebnis(self, kid, ok, text):
         name = (katalog.NACH_ID[kid].name if kid in katalog.NACH_ID
-                else "Systempakete und Browser")
+                else "Abschluss" if kid == "abschluss" else "Systempakete und Browser")
         sym = "✓" if ok else "✗"
         lb = label(f"<span weight='bold'>{sym}</span>  {GLib.markup_escape_text(name)}"
                    + ("" if ok else f" – {GLib.markup_escape_text(text)}"),
@@ -824,12 +825,13 @@ class Assistent(Gtk.Window):
         k.pack_start(r, False, False, 0)
         return k
 
-    def _fertig_fuellen(self, ok, hinweise, danke=False):
+    def _fertig_fuellen(self, ok, hinweise, danke=False, fehlertext=""):
         for c in self.fertig_inhalt.get_children():
             c.destroy()
         self.fertig_titel.set_text("Fertig" if ok else "Fertig – mit Fehlern")
         if not ok:
             self.fertig_inhalt.pack_start(label(
+                fehlertext or
                 f"Einige Teile konnten nicht installiert werden. Details stehen im Protokoll "
                 f"({self.log_datei}). Der Installer kann gefahrlos erneut gestartet werden.",
                 "wst-fehler"), False, False, 0)
@@ -859,11 +861,13 @@ class Assistent(Gtk.Window):
 
     # ------------------------------------------------------------------ Entfernen
     def _entfernen_starten(self):
-        weg = [k for k, cb in self.verwalten_checks.items() if not cb.get_active()]
+        weg = entfernen.reihenfolge(k for k, cb in self.verwalten_checks.items()
+                                    if not cb.get_active())
         self.inst_titel.set_text("Komponenten werden entfernt …")
         self.laeuft = True
 
         def arbeit():
+            ok = True
             for i, kid in enumerate(weg):
                 self._melde("fortschritt", i / len(weg))
                 self._melde("schritt", katalog.NACH_ID[kid].name)
@@ -871,16 +875,20 @@ class Assistent(Gtk.Window):
                     self._melde("log", entfernen.entfernen(kid))
                     self._melde("ergebnis", kid, True, "entfernt")
                 except Exception as e:  # noqa: BLE001
+                    ok = False
                     self._melde("ergebnis", kid, False, str(e))
             self._melde("fortschritt", 1.0)
-            GLib.idle_add(self._entfernen_fertig)
+            GLib.idle_add(self._entfernen_fertig, ok)
         threading.Thread(target=arbeit, daemon=True).start()
 
-    def _entfernen_fertig(self):
+    def _entfernen_fertig(self, ok):
         self.laeuft = False
-        self.inst_titel.set_text("Entfernen abgeschlossen")
-        self._fertig_fuellen(True, ["Einmal ab- und wieder anmelden, damit die Leiste "
-                                    "überall aktualisiert ist."])
+        self.inst_titel.set_text("Entfernen abgeschlossen" if ok
+                                 else "Entfernen mit Fehlern abgeschlossen")
+        self._fertig_fuellen(ok, ["Einmal ab- und wieder anmelden, damit die Leiste "
+                                  "überall aktualisiert ist."],
+                             fehlertext="Einige Teile konnten nicht entfernt werden und sind noch "
+                                        f"installiert. Details stehen im Protokoll ({self.log_datei}).")
         self.btn_weiter.set_sensitive(True)
         return False
 

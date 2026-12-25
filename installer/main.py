@@ -114,13 +114,18 @@ def main():
             print(f"{k.id:18} {k.name:28} {v:8} {'(installiert)' if k.id in inst else ''}")
         return 0
     if args.entfernen:
-        for kid in liste(args.entfernen):
+        rc = 0
+        for kid in entfernen.reihenfolge(liste(args.entfernen)):
             if kid not in katalog.NACH_ID:
                 print(f"Unbekannt: {kid}")
                 continue
             print(f"==> {katalog.NACH_ID[kid].name}")
-            print(entfernen.entfernen(kid))
-        return 0
+            try:
+                print(entfernen.entfernen(kid))
+            except (ablauf.Abbruch, OSError) as e:
+                print(f"FEHLER: {e}")
+                rc = 1
+        return rc
     if args.update_pruefen:
         from installer import aktualisierung
         return aktualisierung.melden_beim_anmelden()

@@ -4,7 +4,7 @@ Die enthaltenen Programme suchen nicht selbst nach Updates, solange sie in
 ~/.config/style-kit/verwaltet.json eingetragen sind (schreibt ablauf._abschluss).
 Neue Versionen kommen nur mit einem neuen Kit-Release:
 
-    pruefen()          → Release-Info oder None (keine neuere Version)
+    pruefen()          → Release-Info oder None (keine neuere Version, letztes Update vollständig)
     holen(info, log)   → Ordner des entpackten, geprüften neuen Pakets
     befehl(ordner)     → Aufruf, der die installierten Komponenten aktualisiert
 
@@ -32,6 +32,8 @@ SCHLUESSEL = os.path.join(marke.ORDNER, "release_key.pem")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
                      marke.KURZ)
 _MAX_PAKET = 200 * 1024 * 1024
+# Nach der Anmeldung ist das Netz oft noch nicht da: Pausen (Sekunden) vor weiteren Versuchen
+_PAUSEN = (120, 600, 1800)
 
 
 class Fehler(Exception):
@@ -61,7 +63,8 @@ def _get(url, accept="application/vnd.github+json", timeout=20):
 
 
 def pruefen():
-    """Neuestes Release, wenn es neuer ist als die installierte Version, sonst None."""
+    """Neuestes Release, wenn es neuer ist als die installierte Version oder wenn deren
+    Installation unvollständig geblieben ist, sonst None."""
     if not REPO and not os.environ.get("WST_UPDATE_API"):
         raise Fehler("Für dieses Kit ist keine Update-Quelle eingerichtet.")
     try:
@@ -81,8 +84,11 @@ def pruefen():
             "signatur": assets.get(name + ".sig"),
             "name": name, "seite": data.get("html_url") or ""}
     _stand_setzen(geprueft=time.time())
-    if not neuer(version):
+    wiederholen = (_version_tupel(version) == _version_tupel(installierte_version())
+                   and bool(ablauf.unvollstaendig()))
+    if not neuer(version) and not wiederholen:
         return None
+    info["wiederholen"] = wiederholen
     if not info["paket"] or not info["pruefsumme"]:
         raise Fehler(f"Version {version}: Paket oder Prüfsumme fehlt im Release.")
     if os.path.exists(SCHLUESSEL) and not info["signatur"]:
@@ -205,11 +211,16 @@ def _oeffnen(cmd):
 
 def _update_melden():
     """True, wenn eine Update-Meldung gezeigt wurde."""
-    try:
-        info = pruefen()
-    except Fehler:
-        return False
-    if not info or _stand().get("gemeldet") == info["version"]:
+    info = None
+    for pause in (*(_PAUSEN if REPO else ()), None):
+        try:
+            info = pruefen()
+            break
+        except Fehler:
+            if pause is None:
+                return False
+            time.sleep(pause)
+    if not info or info["wiederholen"] or _stand().get("gemeldet") == info["version"]:
         return False
     ok, aktion = _melden(f"Update für {marke.PRODUKT}",
                          f"Version {info['version']} ist verfügbar "

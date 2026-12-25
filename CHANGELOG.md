@@ -1,5 +1,16 @@
 # Änderungen
 
+## Unveröffentlicht
+
+- Entfernen von «Design» setzt nur noch Startknopf und Fensterliste an ihren alten Platz. Andere Applets und ihre Einstellungen bleiben in der Leiste. Auch das Farbschema (hell/dunkel für andere Programme) wird zurückgestellt.
+- Scheitert bei einem Update ein Teil oder wird die Passwortabfrage abgebrochen, bietet die Verwaltung das Update weiter an, statt «auf dem neuesten Stand» zu melden.
+- Scheitert das Entfernen einer Komponente, bleibt sie eingetragen und lässt sich erneut entfernen; der Grund wird angezeigt.
+- Veränderte oder fremde Designs in `~/.themes` werden bei Installation und Update nicht mehr überschrieben, sondern als «Name.vorher-Datum» behalten. Liegt ein Design aus einer früheren Kit-Version dort, entsteht dabei einmalig ebenfalls eine solche Kopie.
+- Hängende Installationsschritte werden nach Ablauf des Zeitlimits wirklich beendet.
+- Läuft gerade die Aktualisierungsverwaltung, wartet die Paketinstallation bis zu fünf Minuten, statt sofort abzubrechen.
+- Die Update-Suche nach der Anmeldung wiederholt sich, wenn das Netz noch nicht da ist.
+- Bei voller Platte geht die Liste der installierten Komponenten nicht mehr verloren; Fehler beim Abschluss werden als Fehler angezeigt.
+
 ## 1.2.5
 
 - Enthalten: Cloud Sync 2.6.0 (offline keine Fehlermeldungen mehr, nur das Leistensymbol zeigt «Offline»; sobald wieder Internet da ist, wird sofort neu verbunden).

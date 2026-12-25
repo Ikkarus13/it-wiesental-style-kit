@@ -12,9 +12,11 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -102,13 +104,31 @@ class Installation:
         p = subprocess.Popen(cmd, cwd=cwd, env=e, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace", start_new_session=True)
-        ende = time.monotonic() + timeout
-        for zeile in p.stdout:
-            self.log(zeile.rstrip("\n"))
-            if time.monotonic() > ende:
-                p.kill()
-                raise Abbruch(f"{os.path.basename(cmd[0])} hat zu lange gebraucht.")
-        rc = p.wait()
+        zu_lang = threading.Event()
+
+        def beenden():
+            # eigene Prozessgruppe (start_new_session): trifft auch die Kinder der Shell
+            zu_lang.set()
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                except ProcessLookupError:
+                    return
+                except PermissionError:     # Systemteil läuft als root: zu Ende laufen lassen
+                    zu_lang.clear()
+                    return
+                time.sleep(3)
+        wecker = threading.Timer(timeout, beenden)
+        wecker.daemon = True
+        wecker.start()
+        try:
+            for zeile in p.stdout:
+                self.log(zeile.rstrip("\n"))
+            rc = p.wait()
+        finally:
+            wecker.cancel()
+        if zu_lang.is_set():
+            raise Abbruch(f"{os.path.basename(cmd[0])} hat zu lange gebraucht.")
         if pruefen and rc:
             raise Abbruch(f"{os.path.basename(cmd[0])} endete mit Fehler {rc}.")
         return rc
@@ -172,7 +192,7 @@ class Installation:
                     fehler_root = text
                     self.ergebnisse[sid] = (False, text)
                     melde("ergebnis", sid, False, text)
-                elif sid != "abschluss":
+                else:
                     self.ergebnisse[sid] = (False, text)
                     melde("ergebnis", sid, False, text)
         melde("fortschritt", 1.0)
@@ -283,19 +303,16 @@ class Installation:
         os.makedirs(THEMES, exist_ok=True)
         for name in sorted(os.listdir(d)):
             if os.path.isfile(os.path.join(d, name, "index.theme")):
-                ziel = os.path.join(THEMES, name)
-                if os.path.exists(ziel):
-                    shutil.rmtree(ziel)
-                shutil.copytree(os.path.join(d, name), ziel, symlinks=True)
-                self.log(f"Design {name} → {ziel}")
+                self._design_kopieren(name, os.path.join(d, name))
         if self.a.aktualisieren:
             return                            # nur die Dateien erneuern, Auswahl bleibt
         theme = "Win11-Dark" if self.a.design == "dunkel" else "Win11-Light"
         sicherung = os.path.join(ZIEL, "design-vorher.txt")
         if not os.path.exists(sicherung):
             vorher = []
-            for schema, key in _THEME_KEYS:
-                vorher.append(f"{schema} {key} {_gs_get(schema, key)}")
+            for schema, key in _THEME_KEYS + _FARBSCHEMA_KEYS:
+                if _schema(schema, key):
+                    vorher.append(f"{schema} {key} {json.dumps(_gs_get(schema, key))}")
             with open(sicherung, "w", encoding="utf-8") as f:
                 f.write("\n".join(vorher) + "\n")
         for schema, key in _THEME_KEYS:
@@ -306,6 +323,44 @@ class Installation:
                 "prefer-dark" if self.a.design == "dunkel" else "prefer-light", optional=True)
         if self.a.leiste_mittig:
             self.log(leiste.mittig(os.path.join(ZIEL, "leiste-vorher.txt")))
+
+    def _design_kopieren(self, name, quelle):
+        """Design nach ~/.themes, erst vollständig daneben, dann austauschen. Was dort liegt und
+        nicht unverändert von diesem Kit stammt, bleibt als «<name>.vorher-<Datum>» erhalten."""
+        ziel = os.path.join(THEMES, name)
+        neu_hash = _ordner_hash(quelle)
+        stand_datei = os.path.join(ZIEL, "design-stand.json")
+        try:
+            with open(stand_datei, encoding="utf-8") as f:
+                bekannt = json.load(f)
+        except (OSError, ValueError):
+            bekannt = {}
+        da_hash = _ordner_hash(ziel) if os.path.isdir(ziel) else None
+        if da_hash != neu_hash:
+            tmp = tempfile.mkdtemp(prefix=f".{name}-neu-", dir=THEMES)
+            try:
+                kopie = os.path.join(tmp, name)
+                shutil.copytree(quelle, kopie, symlinks=True)
+                eigen = da_hash is not None and da_hash == bekannt.get(name)
+                alt = None
+                if os.path.lexists(ziel):
+                    alt = (os.path.join(tmp, "alt") if eigen and not os.path.islink(ziel)
+                           else _freier_name(f"{ziel}.vorher-{time.strftime('%Y-%m-%d')}"))
+                    os.rename(ziel, alt)
+                try:
+                    os.rename(kopie, ziel)
+                except OSError:
+                    if alt:
+                        os.rename(alt, ziel)
+                    raise
+                if alt and not alt.startswith(tmp):
+                    self.hinweise.append(f"Das bisherige Design {name} war verändert oder nicht von "
+                                         f"diesem Paket und liegt jetzt unter {alt}.")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        bekannt[name] = neu_hash
+        json_schreiben(stand_datei, bekannt)
+        self.log(f"Design {name} → {ziel}")
 
     # Bei einem Update rufen die Tool-Installer ihren eigenen Update-Weg auf: dann bleiben
     # Leiste, Autostart, Standardprogramme und aktivierte Erweiterungen, wie der Nutzer sie
@@ -440,8 +495,15 @@ class Installation:
                 komp[kid] = m.get(kid, {}).get("version", "")
         status.update({"paket": version(), "komponenten": komp,
                        "design": self.a.design, "zeit": time.strftime("%Y-%m-%d %H:%M")})
-        with open(STATUS, "w", encoding="utf-8") as f:
-            json.dump(status, f, indent=2, ensure_ascii=False)
+        # Was in dieser Version noch fehlt – solange bietet die Verwaltung das Update weiter an
+        offen = set(status.get("unvollstaendig") or [])
+        offen -= {k for k, (ok, _) in self.ergebnisse.items() if ok}
+        if "root" not in self.ergebnisse:
+            offen.discard("root")             # Systempakete sind vollständig
+        offen |= {k for k, (ok, _) in self.ergebnisse.items()
+                  if not ok and (k in komp or k == "root")}
+        status["unvollstaendig"] = sorted(offen)
+        json_schreiben(STATUS, status)
         # Installer und Entfernen-Werkzeug für später behalten
         werkzeug = os.path.join(ZIEL, "installer")
         if os.path.realpath(HIER) != os.path.realpath(werkzeug):
@@ -456,7 +518,14 @@ class Installation:
             stand_setzen(installiert_am=time.time(), nur_wenn_neu=True)
         verwaltet_schreiben(list(komp))
         if self.a.aktualisieren:
-            self.hinweise.append(f"{marke.PRODUKT} ist jetzt auf Version {version()}.")
+            if offen:
+                self.hinweise.append(
+                    f"Das Update auf Version {version()} ist nicht vollständig – "
+                    + (f"später unter «{marke.PRODUKT}» im Startmenü noch einmal "
+                       "«Jetzt aktualisieren» wählen." if (marke.B.get("update_repo") or "").strip()
+                       else "den Installer später erneut starten."))
+            else:
+                self.hinweise.append(f"{marke.PRODUKT} ist jetzt auf Version {version()}.")
             return
         if self.a.webapps:
             namen = ", ".join(f"{katalog.WEBAPP_NACH_ID[w].name} ({katalog.BROWSER_NACH_ID[b].name})"
@@ -473,6 +542,47 @@ class Installation:
 _THEME_KEYS = (("org.cinnamon.desktop.interface", "gtk-theme"),
                ("org.cinnamon.desktop.wm.preferences", "theme"),
                ("org.cinnamon.theme", "name"))
+_FARBSCHEMA_KEYS = (("org.cinnamon.desktop.interface", "gtk-color-scheme"),
+                    ("org.x.apps.portal", "color-scheme"))
+
+
+def json_schreiben(pfad, daten):
+    """Erst daneben schreiben, dann austauschen: Bei voller Platte bleibt der alte Stand."""
+    tmp = pfad + ".neu"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(daten, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, pfad)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _ordner_hash(ordner):
+    """Prüfsumme über Namen und Inhalt aller Dateien eines Ordners."""
+    h = hashlib.sha256()
+    for wurzel, unter, dateien in os.walk(ordner):
+        unter.sort()
+        for name in sorted(dateien + [u for u in unter if os.path.islink(os.path.join(wurzel, u))]):
+            pfad = os.path.join(wurzel, name)
+            h.update(os.path.relpath(pfad, ordner).encode(errors="surrogateescape") + b"\0")
+            if os.path.islink(pfad):
+                h.update(b"-> " + os.readlink(pfad).encode(errors="surrogateescape"))
+            else:
+                with open(pfad, "rb") as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
+
+def _freier_name(pfad):
+    n, frei = 1, pfad
+    while os.path.lexists(frei):
+        n += 1
+        frei = f"{pfad}-{n}"
+    return frei
 
 
 def _schema(schema, key):
@@ -525,6 +635,17 @@ def _rclone_ok():
         return False
 
 
+def unvollstaendig():
+    """Installierte Teile, die beim letzten Lauf gescheitert sind (dazu «root» = Systemteil)."""
+    try:
+        with open(STATUS, encoding="utf-8") as f:
+            status = json.load(f)
+        komp = status.get("komponenten", {})
+        return [k for k in status.get("unvollstaendig") or [] if k in komp or (k == "root" and komp)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
 STAND = os.path.join(ZIEL, "update.json")     # Update- und Erinnerungsstand
 
 
@@ -544,8 +665,7 @@ def stand_setzen(nur_wenn_neu=False, **werte):
             d[k] = v
     try:
         os.makedirs(ZIEL, exist_ok=True)
-        with open(STAND, "w", encoding="utf-8") as f:
-            json.dump(d, f, indent=1)
+        json_schreiben(STAND, d)
     except OSError:
         pass
 
@@ -584,12 +704,8 @@ def verwaltet_schreiben(komponenten):
         os.makedirs(os.path.dirname(VERWALTET), exist_ok=True)
         aktuell = kits.get(marke.KURZ) or next(iter(kits.values()))
         alle = sorted({c for v in kits.values() for c in v.get("komponenten", [])})
-        tmp = VERWALTET + ".neu"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"kit": aktuell.get("kit"), "komponenten": alle,
-                       "verwalten": aktuell.get("verwalten"), "kits": kits},
-                      f, indent=2, ensure_ascii=False)
-        os.replace(tmp, VERWALTET)
+        json_schreiben(VERWALTET, {"kit": aktuell.get("kit"), "komponenten": alle,
+                                   "verwalten": aktuell.get("verwalten"), "kits": kits})
     else:
         try:
             os.unlink(VERWALTET)
