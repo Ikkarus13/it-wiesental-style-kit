@@ -11,6 +11,11 @@ git rev-parse "v$V" >/dev/null 2>&1 && { echo "v$V gibt es schon." >&2; exit 1; 
 [ -z "$(git status --porcelain)" ] || { echo "Bitte zuerst alles committen." >&2; exit 1; }
 NOTES="$(awk -v v="$V" '$0 == "## " v {f = 1; next} /^## / {f = 0} f' CHANGELOG.md | sed '/./,$!d')"
 [ -n "$NOTES" ] || { echo "In CHANGELOG.md fehlt «## $V»." >&2; exit 1; }
+# Bis 0.4.1 setzte Startklar beim Entfernen die ganze Leiste zurück (fremde Applets gingen verloren)
+if grep -q 'set_strv("enabled-applets", old)' komponenten/startklar/tools/leiste.py; then
+    echo "Startklar im Kit ist zu alt – zuerst: ./tools/komponente_uebernehmen.sh startklar" >&2; exit 1
+fi
+python3 -B dev/test_installer.py || { echo "Tests fehlgeschlagen – kein Release." >&2; exit 1; }
 # Signatur (Ed25519): Hat das Kit einen öffentlichen Schlüssel (branding/release_key.pem),
 # prüft die Update-Funktion jedes Paket damit – dann muss hier signiert werden.
 # Schlüssel und Signatur vor Tag und Push prüfen: Danach lässt sich ein Abbruch nicht mehr wiederholen.
