@@ -23,6 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import katalog  # noqa: E402
 
 ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C.UTF-8")
+# Läuft gerade die Aktualisierungsverwaltung, bis zu 5 Minuten auf ihre Sperre warten
+APT = ("apt-get", "-o", "DPkg::Lock::Timeout=300")
 RICHTLINIEN_DATEI = "style-kit.json"   # Standard, sonst auftrag["name"] + .json
 RICHTLINIEN_ORDNER = {"edge": "/etc/opt/edge/policies/managed",
                       "chrome": "/etc/opt/chrome/policies/managed"}
@@ -178,7 +180,7 @@ def rclone_installieren():
         sag(f"rclone {v[0]}.{v[1]} ist aktuell genug.")
         return
     if verfuegbar("rclone"):
-        lauf(["apt-get", "install", "-y", "rclone"])
+        lauf([*APT, "install", "-y", "rclone"])
         v = rclone_version()
         if v and v >= RCLONE_MIN:
             return
@@ -193,7 +195,7 @@ def rclone_installieren():
         if sha256(deb) != RCLONE_SHA256[arch]:
             raise RuntimeError("rclone-Paket hat eine falsche Prüfsumme – nicht installiert.")
         os.chmod(deb, 0o644)
-        lauf(["apt-get", "install", "-y", deb])
+        lauf([*APT, "install", "-y", deb])
 
 
 def webapps_richtlinie(bid, apps, name=None):
@@ -255,7 +257,7 @@ def main():
 
     schritt("Paketlisten aktualisieren")
     try:
-        lauf(["apt-get", "update"])
+        lauf([*APT, "update"])
     except RuntimeError as e:
         sag(f"Warnung: {e} – es wird trotzdem versucht.")
 
@@ -267,7 +269,7 @@ def main():
     if pakete:
         schritt("Systempakete installieren")
         try:
-            lauf(["apt-get", "install", "-y", "--no-install-recommends", *pakete])
+            lauf([*APT, "install", "-y", "--no-install-recommends", *pakete])
         except RuntimeError as e:
             fehler.append(f"Systempakete: {e}")
 
@@ -275,7 +277,7 @@ def main():
         b = katalog.BROWSER_NACH_ID[bid]
         schritt(f"{b.name} installieren")
         try:
-            lauf(["apt-get", "install", "-y", b.paket])
+            lauf([*APT, "install", "-y", b.paket])
         except RuntimeError as e:
             fehler.append(f"{b.name}: {e}")
 
