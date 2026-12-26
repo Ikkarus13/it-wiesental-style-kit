@@ -9,7 +9,6 @@ import contextlib
 import os
 import queue
 import shutil
-import socket
 import subprocess
 import threading
 import time
@@ -30,6 +29,7 @@ PARTIAL_CHECK_SECONDS = 60
 PARTIAL_MAX_AGE_SECONDS = 600
 HEAD_ONLY_BYTES = 16 * 1024 * 1024
 HEAD_ONLY_MAX_AGE_SECONDS = 60
+RESCUED = "(gerettete Dateien)"          # Eintrag in rt.errors, kein Pfad im OneDrive
 SNIFF_SMALL_BYTES = 2 * 1024 * 1024     # = --buffer-size: so viel laedt ein kurzer Blick hinein
 
 
@@ -60,6 +60,9 @@ class AccountRuntime:
         self._recent_uploads = set()
         self._last_quota = 0
         self._trash_busy = False
+        self.mount_lock = threading.Lock()   # Neustart, Loesen und Entfernen nacheinander
+        self._restart_waiting = False
+        self._merge_lock = threading.Lock()
 
     @property
     def view(self):
@@ -144,6 +147,7 @@ class Engine:
         netstate.setup()
         netstate.on_change(self._on_network)
         self._hang_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._unsticking = set()     # Konten, deren Laufwerk gerade neu eingehaengt wird
 
     # ------------------------------------------------------------ Standby
@@ -218,17 +222,15 @@ class Engine:
 
         def work():
             try:
-                old = rt.mount
-                if old:
-                    old.stop()
-                    if old._thread:
-                        old._thread.join(10)   # dessen "stopped" soll nicht den Neustart ueberholen
-                # Im Standby nicht neu einhaengen – erst nach dem Aufwachen
-                while self.sleeping.is_set() and not self._stop.is_set():
-                    time.sleep(1)
-                if not self._stop.is_set() and rt.account.id in self.runtimes:
-                    self._start_mount(rt)
-                    self.on_status()
+                with rt.mount_lock:
+                    if rt.mount:
+                        rt.mount.stop()
+                    # Im Standby nicht neu einhaengen – erst nach dem Aufwachen
+                    while self.sleeping.is_set() and self._active(rt):
+                        time.sleep(1)
+                    if self._active(rt):
+                        self._start_mount(rt)
+                self.on_status()
             finally:
                 self._unsticking.discard(rt.account.id)
         threading.Thread(target=work, daemon=True, name=f"unstick-{rt.account.id}").start()
@@ -239,7 +241,7 @@ class Engine:
         self.on_status()
 
     def exclude_from_indexer(self):
-        mounts = [p for rt in self.runtimes.values()
+        mounts = [p for rt in list(self.runtimes.values())
                   for p in (rt.account.mount_path, rt.account.real_path)]
         try:
             removed = indexer.exclude_mounts(mounts, folders.read_user_dirs())
@@ -266,7 +268,7 @@ class Engine:
             t = threading.Thread(target=fn, name=name, daemon=True)
             t.start()
             self._threads.append(t)
-        for rt in self.runtimes.values():
+        for rt in list(self.runtimes.values()):
             if rt.account.enabled:
                 self._start_mount(rt)
         self._write_state()
@@ -274,12 +276,18 @@ class Engine:
     def stop(self):
         self._stop.set()
         self.backup.stop()
+        self.backup.wait_moved(15)       # braucht das Laufwerk noch zum Aufraeumen
         if self._sleep_guard:
             self._sleep_guard.close()
         threads = []
-        for rt in self.runtimes.values():
+
+        def halt(rt):
+            with rt.mount_lock:
+                if rt.mount:
+                    rt.mount.stop()
+        for rt in list(self.runtimes.values()):
             if rt.mount:
-                t = threading.Thread(target=rt.mount.stop, daemon=True)
+                t = threading.Thread(target=halt, args=(rt,), daemon=True)
                 t.start()
                 threads.append(t)
         for t in threads:
@@ -288,6 +296,9 @@ class Engine:
             os.unlink(config.STATE_FILE)
         except OSError:
             pass
+
+    def _active(self, rt):
+        return not self._stop.is_set() and self.runtimes.get(rt.account.id) is rt
 
     def _start_mount(self, rt):
         if not self.binary:
@@ -300,7 +311,7 @@ class Engine:
     def _on_network(self, online):
         """Netz wieder da: wartende Konten sofort verbinden statt auf den naechsten Versuch."""
         if online:
-            for rt in self.runtimes.values():
+            for rt in list(self.runtimes.values()):
                 if rt.mount:
                     rt.mount.wake()
         self.on_status()
@@ -311,10 +322,8 @@ class Engine:
             return
         if kind == "mounted":
             rt.status, rt.error = "ok", ""
-            if rt.mount.rescued:
-                rescued, rt.mount.rescued = rt.mount.rescued, None
-                threading.Thread(target=self.merge_rescued, args=(rt, rescued),
-                                 daemon=True).start()
+            if rclone.rescued_dirs(acc_id):
+                threading.Thread(target=self._merge_all_rescued, args=(rt,), daemon=True).start()
             self._write_state()
             self.on_changed([rt.account.mount_path])
             self.queue_pinned_rescan(rt)
@@ -364,19 +373,45 @@ class Engine:
                              remote_path=info.rel_path, site_url=info.site_url, host=info.host)
         return self.add_account(acc)
 
+    def unlink_info(self, acc_id):
+        """(nicht hochgeladene, gerettete Dateien) des Kontos samt seiner Teams-Ordner. Zaehlt direkt
+        im rclone-Cache, also auch, wenn das Konto gerade nicht verbunden ist."""
+        ids = [acc_id] + [r.account.id for r in list(self.runtimes.values())
+                          if r.account.parent_id == acc_id]
+        dirty = rescued = 0
+        for i in ids:
+            queued = {q.get("name") for q in (self.runtimes[i].queue if i in self.runtimes else [])}
+            found = 0
+            for root, _dirs, files in os.walk(os.path.join(config.account_cache_dir(i), "vfsMeta")):
+                found += sum(1 for fn in files
+                             if (states.read_meta(os.path.join(root, fn)) or {}).get("Dirty"))
+            dirty += max(found, len(queued))
+            for p in rclone.rescued_dirs(i):
+                rescued += sum(len(files) for _r, _d, files in os.walk(p))
+        return dirty, rescued
+
     def find_library(self, drive_id, rel_path):
-        for rt in self.runtimes.values():
+        for rt in list(self.runtimes.values()):
             a = rt.account
             if a.is_library and a.drive_id == drive_id and a.remote_path == rel_path:
                 return rt
         return None
 
     def remove_account(self, acc_id):
-        for child in [r.account.id for r in self.runtimes.values() if r.account.parent_id == acc_id]:
+        for child in [r.account.id for r in list(self.runtimes.values()) if r.account.parent_id == acc_id]:
             self.remove_account(child)
         rt = self.runtimes.pop(acc_id, None)
-        if rt and rt.mount:
-            rt.mount.stop()
+        if rt:
+            with rt.mount_lock:
+                if rt.mount:
+                    rt.mount.stop()
+        rescued = rclone.rescue_base(acc_id)
+        if rclone.rescued_dirs(acc_id):
+            # nie in ein spaeteres Konto mit derselben Kennung uebernehmen
+            try:
+                os.rename(rescued, f"{rescued}-entfernt-{time.strftime('%Y-%m-%d_%H-%M-%S')}")
+            except OSError:
+                pass
         config.save_accounts([a for a in config.load_accounts() if a.id != acc_id])
         shutil.rmtree(config.account_dir(acc_id), ignore_errors=True)
         shutil.rmtree(config.account_cache_dir(acc_id), ignore_errors=True)
@@ -396,13 +431,17 @@ class Engine:
 
     def restart_account(self, acc_id):
         rt = self.runtimes.get(acc_id)
-        if not rt:
-            return
+        if not rt or rt._restart_waiting:
+            return      # ein wartender Neustart nimmt die neuen Einstellungen ohnehin mit
+        rt._restart_waiting = True
 
         def work():
-            if rt.mount:
-                rt.mount.stop()
-            self._start_mount(rt)
+            with rt.mount_lock:     # nie zwei Ueberwacher fuer dasselbe Laufwerk
+                rt._restart_waiting = False
+                if rt.mount:
+                    rt.mount.stop()
+                if self._active(rt):
+                    self._start_mount(rt)
             self.on_status()
         threading.Thread(target=work, daemon=True).start()
 
@@ -420,14 +459,14 @@ class Engine:
         self.activity.appendleft(act)
 
     def unsynced_count(self):
-        return sum(len(rt.queue) for rt in self.runtimes.values())
+        return sum(len(rt.queue) for rt in list(self.runtimes.values()))
 
     # ------------------------------------------------------------ Pfade
 
     def locate(self, path):
         path = os.path.abspath(path)
         for candidate in (path, os.path.realpath(path)):
-            for rt in self.runtimes.values():
+            for rt in list(self.runtimes.values()):
                 rel = rt.rel(candidate)
                 if rel is not None:
                     return rt, rel
@@ -795,7 +834,19 @@ class Engine:
         return res.get("url", "")
 
     def sync_now(self):
-        for rt in self.runtimes.values():
+        """Kehrt sofort zurueck; die Abfragen koennen je Konto bis zu einer Minute dauern."""
+        threading.Thread(target=self._sync_now, daemon=True, name="sync-now").start()
+
+    def _sync_now(self):
+        if not self._sync_lock.acquire(blocking=False):
+            return      # laeuft schon
+        try:
+            self._sync_accounts()
+        finally:
+            self._sync_lock.release()
+
+    def _sync_accounts(self):
+        for rt in list(self.runtimes.values()):
             if rt.mount and rt.mount.running:
                 try:
                     rt.mount.call("vfs/refresh", recursive=False, timeout=60)
@@ -806,9 +857,13 @@ class Engine:
 
     def set_paused(self, paused):
         self.settings["paused"] = bool(paused)
-        for rt in self.runtimes.values():
-            if not paused:
-                self._release_queue(rt)
+        if not paused:
+            def release():
+                for rt in list(self.runtimes.values()):
+                    if not self.settings["paused"]:
+                        self._release_queue(rt)
+            threading.Thread(target=release, daemon=True).start()
+            self.backup.sync_now()
         self.on_status()
 
     def _release_queue(self, rt):
@@ -954,6 +1009,8 @@ class Engine:
         view = rt.view
         now = time.time()
         for rel in list(rt.errors):
+            if rel == RESCUED and rclone.rescued_dirs(rt.account.id):
+                continue
             if rel in rt.busy or rel in queued or now - rt.error_times.get(rel, 0) < 30:
                 continue
             meta = states.read_meta(view.meta_path(rel)) if view.meta_dir else None
@@ -968,7 +1025,7 @@ class Engine:
     def problems(self):
         """Alle offenen Probleme fuer die Oberflaeche."""
         result = []
-        for rt in self.runtimes.values():
+        for rt in list(self.runtimes.values()):
             if rt.status == "error" and rt.error:
                 result.append({"acc_id": rt.account.id, "account": rt.account.label,
                                "rel": "", "path": rt.account.mount_path, "error": rt.error,
@@ -997,39 +1054,49 @@ class Engine:
             self.restart_account(acc_id)
             return
         self.dismiss_problem(acc_id, rel)
+        if rel == RESCUED:
+            threading.Thread(target=self._merge_all_rescued, args=(rt,), daemon=True).start()
+            return
         meta = states.read_meta(rt.view.meta_path(rel)) if rt.view.meta_dir else None
         if meta and meta.get("Dirty"):
-            self._release_queue(rt)                 # Upload sofort neu anstossen
+            # Upload sofort neu anstossen
+            threading.Thread(target=self._release_queue, args=(rt,), daemon=True).start()
         else:
             self._enqueue("hydrate", rt, rel)       # Download erneut versuchen
+
+    def _merge_all_rescued(self, rt):
+        with rt._merge_lock:
+            for rescued in rclone.rescued_dirs(rt.account.id):
+                self.merge_rescued(rt, rescued)
 
     def merge_rescued(self, rt, rescued):
         """Vor dem Verbinden lokal gespeicherte Dateien in OneDrive uebernehmen.
         Gibt es online schon eine Datei gleichen Namens, entsteht eine Kopie
         „Name-RECHNER.ext“ (wie beim Windows-Client)."""
-        host = socket.gethostname()
         moved, failed = 0, []
         for dirpath, _dirs, files in os.walk(rescued):
             rel_dir = os.path.relpath(dirpath, rescued)
             rel_dir = "" if rel_dir == "." else rel_dir
+            names = folders.OnlineNames(rt, rel_dir)
             for fn in files:
                 src = os.path.join(dirpath, fn)
                 rel = os.path.join(rel_dir, fn) if rel_dir else fn
-                target = rt.abs(rel)
+                created = False
                 try:
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    if os.path.lexists(target):
-                        stem, ext = os.path.splitext(fn)
-                        n, cand = 1, os.path.join(os.path.dirname(target), f"{stem}-{host}{ext}")
-                        while os.path.lexists(cand):
-                            n += 1
-                            cand = os.path.join(os.path.dirname(target), f"{stem}-{host}-{n}{ext}")
-                        target = cand
+                    os.makedirs(rt.abs(rel_dir), exist_ok=True)
+                    target = names.free(fn)
+                    created = True
                     shutil.copy2(src, target)
+                    created = False
                     os.remove(src)
                     moved += 1
                 except OSError as e:
                     failed.append(f"{rel}: {e}")
+                    if created:     # eigene Teilkopie; das Original liegt noch im Rettungsordner
+                        try:
+                            os.remove(target)
+                        except OSError:
+                            pass
         for dirpath, _dirs, _files in sorted(os.walk(rescued), key=lambda x: -len(x[0])):
             try:
                 os.rmdir(dirpath)
@@ -1040,9 +1107,13 @@ class Engine:
                            f"{moved} {'Datei' if moved == 1 else 'Dateien'}, die vor dem Verbinden "
                            "gespeichert wurden, in OneDrive übernommen.", "info")
         if failed:
-            rt.errors["(gerettete Dateien)"] = "Nicht übernommen, liegen in " + rescued + ": " + \
+            rt.errors[RESCUED] = "Nicht übernommen, liegen in " + rescued + ": " + \
                 "; ".join(failed[:5])
-            rt.error_times["(gerettete Dateien)"] = time.time()
+            rt.error_times[RESCUED] = time.time()
+            self.on_notify(rt.account.label,
+                           f"{len(failed)} {'Datei' if len(failed) == 1 else 'Dateien'}, die vor dem "
+                           "Verbinden gespeichert wurden, konnten nicht in OneDrive übernommen werden. "
+                           f"Sie liegen in {rescued}.", "error")
             self.on_status()
 
     def _update_quota(self, rt):
@@ -1107,9 +1178,12 @@ class Engine:
         while not self._stop.wait(30):
             if self.sleeping.is_set():
                 continue
-            with self.fs_job():
-                last_pin, last_sense, last_partial = self._housekeeping_round(
-                    last_pin, last_sense, last_partial)
+            try:
+                with self.fs_job():
+                    last_pin, last_sense, last_partial = self._housekeeping_round(
+                        last_pin, last_sense, last_partial)
+            except Exception as e:  # noqa: BLE001 - der Thread muss weiterlaufen
+                print(f"onedrive-mint: Hintergrundarbeiten: {e}", flush=True)
 
     def _housekeeping_round(self, last_pin, last_sense, last_partial):
         now = time.time()
@@ -1117,19 +1191,19 @@ class Engine:
             # Nur angelesene Dateien (Vorschau, Dateityp-Erkennung, abgebrochene Downloads)
             # belegen bei rclone trotzdem die volle Dateigroesse -> wieder freigeben.
             last_partial = now
-            for rt in self.runtimes.values():
+            for rt in list(self.runtimes.values()):
                 if rt.mount and rt.mount.running:
                     self._evict(rt, "", only_partial=True)
         if now - last_pin > PIN_RESCAN_SECONDS:
             last_pin = now
-            for rt in self.runtimes.values():
+            for rt in list(self.runtimes.values()):
                 if rt.mount and rt.mount.running:
                     self.queue_pinned_rescan(rt)
                     self.start_thumb_scan(rt)
         days = self.settings["storage_sense_days"]
         if days and now - last_sense > STORAGE_SENSE_SECONDS:
             last_sense = now
-            for rt in self.runtimes.values():
+            for rt in list(self.runtimes.values()):
                 if rt.mount and rt.mount.running:
                     freed = self._evict(rt, "", older_than=now - days * 86400)
                     if freed > 50 * 1024 * 1024:
@@ -1140,7 +1214,7 @@ class Engine:
 
     def free_up_all_unused(self):
         total = 0
-        for rt in self.runtimes.values():
+        for rt in list(self.runtimes.values()):
             if rt.mount and rt.mount.running:
                 total += self._evict(rt, "", older_than=time.time())
         return total
@@ -1169,7 +1243,7 @@ class Engine:
             "busy": {},
             "errors": {},
         }
-        for rt in self.runtimes.values():
+        for rt in list(self.runtimes.values()):
             m = rt.mount
             data["accounts"].append({
                 "id": rt.account.id,
@@ -1232,6 +1306,10 @@ class Engine:
             n = sum(len(rt.errors) for rt in rts)
             return "warning", f"{n} {'Element konnte' if n == 1 else 'Elemente konnten'} " \
                               "nicht synchronisiert werden"
+        if self.backup.errors:
+            if self.backup.question:
+                return "warning", "Desktop-Abgleich angehalten – bitte Rückfrage beantworten"
+            return "warning", "Ordnersicherung: nicht alles konnte gesichert werden"
         return "ok", "Ihre Dateien sind auf dem neuesten Stand"
 
 

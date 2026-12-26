@@ -24,10 +24,12 @@ Methoden/Eigenschaften:
 """
 import os
 import subprocess
+import threading
+import time
 
 from gi.repository import Gio, GLib
 
-from . import places
+from . import mounts, places
 from .config import get_config
 
 
@@ -51,11 +53,90 @@ def open_terminal(path):
 def launch_file(gfile, parent_window=None):
     """Datei mit Standardanwendung öffnen (wie Doppelklick). Programme,
     ausführbare Skripte und App-Starter (.desktop) laufen nie stillschweigend:
-    erst eine Rückfrage, aus Archiven/Netzwerkorten gar nicht (wie Nemo/Windows)."""
-    probe = _probe(gfile)
+    erst eine Rückfrage, aus Archiven/Netzwerkorten gar nicht (wie Nemo/Windows).
+    Auf eingehängtem OneDrive/Netzlaufwerk wird im Hintergrund nachgesehen (gibt None
+    zurück); nochmals dieselbe Datei öffnen zählt so lange nicht."""
+    if _on_slow_drive(gfile):
+        _open_later(gfile, parent_window)
+        return None
+    return _open_probed(gfile, _probe(gfile), parent_window)
+
+
+def _open_probed(gfile, probe, parent_window):
     if probe["kind"] is None:
         return _launch_default(gfile)
     return _guarded(gfile, probe, parent_window)
+
+
+def _on_slow_drive(gfile):
+    return gfile.get_uri().startswith("file:") and mounts.slow(gfile.get_path())
+
+
+# ---------------------------------------------------------------------------
+# Öffnen von langsamen Laufwerken
+# ---------------------------------------------------------------------------
+_opening = []           # in der Reihenfolge der Klicks: {"file", "window", "probe", "since"}
+_open_state = {"busy": False, "timer": 0}
+OPEN_ORDER_WAIT = 2     # Sekunden: so lange wartet eine Datei auf früher angeklickte
+
+
+def _open_later(gfile, window):
+    if any(e["file"].equal(gfile) for e in _opening):
+        return
+    entry = {"file": gfile, "window": window, "probe": None, "since": 0}
+    _opening.append(entry)
+    app = Gio.Application.get_default()
+    if app is not None:
+        app.hold()              # Fenster gleich danach geschlossen: trotzdem öffnen
+
+    def probe():
+        try:
+            return _probe(gfile)
+        except Exception as exc:        # sonst bliebe der Eintrag für immer stehen
+            print(f"[filefenster] Öffnen fehlgeschlagen: {exc}")
+            return None
+
+    def done(result):
+        entry["probe"], entry["since"] = result, time.monotonic()
+        if result is None:
+            _opening.remove(entry)
+        _open_ready()
+        if app is not None:
+            app.release()
+        return False
+    threading.Thread(target=lambda: GLib.idle_add(done, probe()),
+                     name="filefenster-öffnen", daemon=True).start()
+
+
+def _open_ready():
+    """Öffnen, was abgeklärt ist: der Reihe nach, eine Rückfrage nach der anderen. Eine
+    hängende Datei hält die übrigen höchstens OPEN_ORDER_WAIT Sekunden auf."""
+    if _open_state["timer"]:
+        GLib.source_remove(_open_state["timer"])
+        _open_state["timer"] = 0
+    if _open_state["busy"]:     # Rückfrage offen: danach geht es in der Schleife unten weiter
+        return
+    _open_state["busy"] = True
+    try:
+        while True:
+            late = time.monotonic() - OPEN_ORDER_WAIT
+            entry = next((e for i, e in enumerate(_opening)
+                          if e["probe"] and (i == 0 or e["since"] <= late)), None)
+            if entry is None:
+                break
+            _opening.remove(entry)
+            window = entry["window"]
+            if window is not None and not window.get_realized():
+                window = None   # inzwischen geschlossen
+            _open_probed(entry["file"], entry["probe"], window)
+    finally:
+        _open_state["busy"] = False
+    if any(e["probe"] for e in _opening):
+        def again():
+            _open_state["timer"] = 0
+            _open_ready()
+            return False
+        _open_state["timer"] = GLib.timeout_add(250, again)
 
 
 # ---------------------------------------------------------------------------
@@ -138,8 +219,15 @@ def _probe(gfile):
         kind = "foreign"
     elif _runs_code(app):       # Standard-App führt die Datei aus (Wine, Interpreter …)
         kind = "foreign"
+    starter = None
+    if kind == "desktop" and local and path:
+        try:
+            starter = Gio.DesktopAppInfo.new_from_filename(path)
+        except (TypeError, GLib.Error):
+            pass
     return {"kind": kind, "ct": ct, "path": path, "local": local and bool(path),
-            "exe": exe, "app": app}
+            "exe": exe, "app": app, "starter": starter,
+            "trusted": starter is not None and _trusted_desktop(path)}
 
 
 def _shebang(path):
@@ -159,6 +247,21 @@ def _ask(parent, text, title, buttons, default=0):
 
 
 def _launch_default(gfile):
+    if _on_slow_drive(gfile):       # GIO fragt sonst im Hauptthread nach dem Dateityp
+        app = Gio.Application.get_default()
+        if app is not None:
+            app.hold()              # letztes Fenster schon zu: erst nach dem Start beenden
+
+        def done(_src, res):
+            try:
+                Gio.AppInfo.launch_default_for_uri_finish(res)
+            except GLib.Error as exc:
+                print(f"[filefenster] Öffnen fehlgeschlagen: {exc.message}")
+            finally:
+                if app is not None:
+                    app.release()
+        Gio.AppInfo.launch_default_for_uri_async(gfile.get_uri(), None, None, done)
+        return True
     try:
         Gio.AppInfo.launch_default_for_uri(gfile.get_uri(), None)
         return True
@@ -210,13 +313,8 @@ def _guarded(gfile, probe, parent):
     desc = places.safe_text(Gio.content_type_get_description(ct)) if ct else "Programm"
     title = "Sicherheitswarnung"
     if kind == "desktop":
-        app = None
-        if local and path:
-            try:
-                app = Gio.DesktopAppInfo.new_from_filename(path)
-            except (TypeError, GLib.Error):
-                app = None
-        if app is not None and _trusted_desktop(path):
+        app = probe["starter"]
+        if probe["trusted"]:
             return _start_app(app, [])      # wie aus dem Startmenü
         if app is not None:
             cmd = places.safe_text(app.get_commandline() or "")

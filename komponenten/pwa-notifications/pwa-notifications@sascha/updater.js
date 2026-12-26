@@ -3,6 +3,7 @@
 // Neue Version = Release mit Tag «vX.Y.Z» und dem Paket «<uuid>-X.Y.Z.tar.gz»
 // (erzeugt tools/release.sh). Liegt die Erweiterung in einem Git-Checkout
 // (Entwicklerinstallation, per Symlink), wird stattdessen «git pull» ausgeführt.
+// Liegt release_key.pem in der Erweiterung, muss das Paket dazu passend signiert sein (Ed25519).
 // Alles läuft asynchron über curl/tar, damit Cinnamon nie blockiert.
 
 const GLib = imports.gi.GLib;
@@ -160,14 +161,35 @@ async function check(repo, token, uuid, current) {
     let assets = rel.assets || [];
     let asset = assets.find(a => a.name === uuid + '-' + version + '.tar.gz')
              || assets.find(a => a.name.endsWith('.tar.gz'));
+    let extra = ending => {
+        let a = asset && assets.find(x => x.name === asset.name + ending);
+        return a ? { api: a.url, download: a.browser_download_url } : null;
+    };
     return {
         version: version,
         newer: !!version && compareVersions(version, current) > 0,
         notes: rel.body || '',
         page: rel.html_url,
         assetApi: asset ? asset.url : null,
-        assetDownload: asset ? asset.browser_download_url : null
+        assetDownload: asset ? asset.browser_download_url : null,
+        sha256: extra('.sha256'),
+        sig: extra('.sig')
     };
+}
+
+// Prüfsumme und Ed25519-Signatur des Pakets prüfen (wie bei Startklar); wirft, wenn etwas nicht passt
+async function verify(pkg, key) {
+    let [, bytes] = GLib.file_get_contents(pkg + '.sha256');
+    let expected = new TextDecoder().decode(bytes).trim().split(/\s+/)[0].toLowerCase();
+    let r = await run(['sha256sum', '--', pkg]);
+    if (r.status !== 0 || !/^[0-9a-f]{64}$/.test(expected) || r.out.slice(0, 64) !== expected)
+        throw new Error('Prüfsumme des Update-Pakets stimmt nicht.');
+    if (!GLib.find_program_in_path('openssl'))
+        throw new Error('openssl fehlt – die Signatur lässt sich nicht prüfen.');
+    r = await run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', key, '-rawin',
+                   '-in', pkg, '-sigfile', pkg + '.sig']);
+    if (r.status !== 0 || !r.out.includes('Success'))
+        throw new Error('Signatur des Update-Pakets ist ungültig.');
 }
 
 function readMetadata(dir) {
@@ -197,6 +219,10 @@ async function install(info, token, uuid, extDir, cacheDir) {
     }
     if (!info.assetApi)
         throw new Error('Das Release enthält kein Installationspaket (' + uuid + '-' + info.version + '.tar.gz).');
+    let key = GLib.build_filenamev([extDir, 'release_key.pem']);
+    let signed = GLib.file_test(key, GLib.FileTest.EXISTS);
+    if (signed && !(info.sha256 && info.sig))
+        throw new Error('Das Release ist nicht signiert.');
 
     // Arbeitsordner neben der Erweiterung: gleiches Dateisystem, der Tausch unten ist also ein
     // rename und kann nicht mittendrin abbrechen
@@ -210,11 +236,19 @@ async function install(info, token, uuid, extDir, cacheDir) {
         let pkg = tmp + '/paket.tar.gz';
         // Mit Token über die API (private Repos), sonst über den öffentlichen Download-Link.
         // curl gibt den Authorization-Header bei der Weiterleitung zum Speicher nicht weiter.
-        let url = (token ? info.assetApi : info.assetDownload) || info.assetApi || info.assetDownload;
-        r = await run(['curl', '-sS', '-fL', '--max-time', '180', '-K', '-', '-o', pkg, url],
+        let files = [[pkg, info.assetApi, info.assetDownload]];
+        if (signed)
+            files.push([pkg + '.sha256', info.sha256.api, info.sha256.download],
+                       [pkg + '.sig', info.sig.api, info.sig.download]);
+        for (let [file, api, download] of files) {
+            let url = (token ? api : download) || api || download;
+            r = await run(['curl', '-sS', '-fL', '--max-time', '180', '-K', '-', '-o', file, url],
                           curlConfig(token, 'application/octet-stream', info.version));
-        if (r.status !== 0)
-            throw new Error('Download fehlgeschlagen: ' + r.err);
+            if (r.status !== 0)
+                throw new Error('Download fehlgeschlagen: ' + r.err);
+        }
+        if (signed)
+            await verify(pkg, key);
 
         let out = tmp + '/inhalt';
         GLib.mkdir_with_parents(out, 0o700);

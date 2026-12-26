@@ -78,6 +78,22 @@ class ProblemsWindow(Gtk.Window):
                 eng.dismiss_problem(p["acc_id"], p["rel"])
         GLib.timeout_add(500, lambda: self.refresh(force=True) and False)
 
+    def _answer(self, what, label):
+        """Rueckfrage des Desktop-Abgleichs beantworten (loescht evtl. Dateien, darum bestaetigen)."""
+        backup = self.app.engine.backup
+        question = backup.question       # der Abgleich laeuft weiter, waehrend der Dialog offen ist
+        if what not in dict(backup.answers(question)):
+            return                       # inzwischen erledigt oder eine andere Rueckfrage
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.WARNING,
+                                buttons=Gtk.ButtonsType.NONE, text=f"{label}?")
+        dlg.format_secondary_text(backup.consequence(what, question))
+        dlg.add_buttons("Abbrechen", Gtk.ResponseType.CANCEL, label, Gtk.ResponseType.OK)
+        res = dlg.run()
+        dlg.destroy()
+        if res == Gtk.ResponseType.OK:
+            backup.answer(what, question)
+
     def refresh(self, force=False):
         problems = self.app.engine.problems()
         sig = tuple((p["acc_id"], p["rel"], p["error"]) for p in problems)
@@ -115,7 +131,7 @@ class ProblemsWindow(Gtk.Window):
         head.pack_start(title, True, True, 0)
         box.pack_start(head, False, False, 0)
 
-        expl = Gtk.Label(label=explain(p["error"]), xalign=0)
+        expl = Gtk.Label(label=p["error"] if p.get("plain") else explain(p["error"]), xalign=0)
         expl.set_line_wrap(True)
         expl.set_max_width_chars(70)
         box.pack_start(expl, False, False, 0)
@@ -133,6 +149,8 @@ class ProblemsWindow(Gtk.Window):
         eng = self.app.engine
         actions = []
         if p["kind"] == "backup":
+            for what, label in p["answers"]:
+                actions.append((label, lambda w=what, t=label: self._answer(w, t)))
             actions.append(("Jetzt abgleichen", eng.backup.sync_now))
             actions.append(("Einstellungen", self.app.show_settings))
         elif p["kind"] == "file":

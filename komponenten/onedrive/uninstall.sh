@@ -2,6 +2,21 @@
 # Entfernt den Synchronisierungs-Client für Microsoft OneDrive. Konten/Cache werden nur auf Nachfrage gelöscht.
 set -uo pipefail
 
+# Mit aktiver Ordnersicherung zeigten Desktop, Dokumente und Bilder danach ins Leere
+if python3 - "$HOME/.config/onedrive-mint/settings.json" <<'EOF'
+import json, sys
+try:
+    b = json.load(open(sys.argv[1], encoding="utf-8")).get("folder_backup") or {}
+except (OSError, ValueError, AttributeError):
+    b = {}
+sys.exit(0 if b.get("folders") else 1)
+EOF
+then
+    echo "Die Ordnersicherung (Desktop, Dokumente, Bilder) ist noch aktiv." >&2
+    echo "Bitte zuerst unter Einstellungen → Sicherung alle Sicherungen beenden, dann erneut ausführen." >&2
+    exit 1
+fi
+
 "$HOME/.local/bin/onedrive-mint" --quit 2>/dev/null
 sleep 3
 
@@ -34,8 +49,16 @@ if [[ "${ans:-n}" =~ ^[JjYy]$ ]]; then
         echo "Ein OneDrive-Ordner ist noch eingehängt – Kontodaten und Cache bleiben erhalten." >&2
     else
         # --one-file-system: niemals in ein noch eingehaengtes OneDrive hinein loeschen
-        rm -rf --one-file-system "$HOME/.config/onedrive-mint" "$HOME/.cache/onedrive-mint" \
-            "$HOME/.local/state/onedrive-mint"
+        STATE="$HOME/.local/state/onedrive-mint"
+        rm -rf --one-file-system "$HOME/.config/onedrive-mint" "$HOME/.cache/onedrive-mint"
+        if [ -n "$(find "$STATE/gerettet" "$STATE/desktop-ersetzt" -type f -print -quit 2>/dev/null)" ]; then
+            # vor dem Verbinden gespeicherte und beim Abgleich ersetzte Dateien, die es nur hier gibt
+            find "$STATE" -mindepth 1 -maxdepth 1 ! -name gerettet ! -name desktop-ersetzt \
+                -exec rm -rf --one-file-system {} +
+            echo "Nicht übernommene oder ersetzte Dateien bleiben in $STATE."
+        else
+            rm -rf --one-file-system "$STATE"
+        fi
     fi
 fi
 nemo -q >/dev/null 2>&1 || true

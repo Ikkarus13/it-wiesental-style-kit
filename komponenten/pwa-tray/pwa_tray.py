@@ -52,7 +52,10 @@ def load_config():
     try:
         with open(CONFIG_PATH) as f:
             user = json.load(f)
+        knopf = user.pop("button", None)
         cfg.update(user)
+        if isinstance(knopf, dict):  # nur "width" oder nur "height" angegeben -> Rest Standard
+            cfg["button"].update(knopf)
     except FileNotFoundError:
         os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         with open(CONFIG_PATH, "w") as f:

@@ -2,9 +2,12 @@
 
 Neue Version = neues Release mit Tag «vX.Y.Z» (siehe tools/release.sh). Ein Git-Checkout
 wird per «git pull» aktualisiert, eine entpackte Installation durch Überschreiben der Dateien.
+Liegt release_key.pem im Programmordner, muss das Paket dazu passend signiert sein (Ed25519).
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -18,6 +21,7 @@ from version import VERSION
 
 APP_DIR = Path(__file__).resolve().parent
 REPO = 'Ikkarus13/emoji-panel'
+KEY = APP_DIR / 'release_key.pem'     # öffentlicher Schlüssel; fehlt er, gibt es keine Signaturprüfung
 
 # --- Style Kit ----------------------------------------------------------
 # Wurde das Emoji-Panel über ein Style Kit installiert, kommen Updates nur noch über
@@ -141,9 +145,28 @@ def check(repo=REPO, token=None):
     v = rel.get('tag_name', '').lstrip('vV')
     if not v or _ver(v) <= _ver(VERSION):
         return None
-    asset = next((a['url'] for a in rel.get('assets', []) if a['name'].endswith('.tar.gz')), None)
+    assets = {a['name']: a['url'] for a in rel.get('assets', [])}
+    name = next((n for n in assets if n.endswith('.tar.gz')), None)
+    asset = assets.get(name)
     return {'version': v, 'notes': rel.get('body') or '', 'url': rel.get('html_url'),
-            'tarball': asset or rel['tarball_url'], 'is_asset': bool(asset), 'token': token}
+            'tarball': asset or rel['tarball_url'], 'is_asset': bool(asset), 'token': token,
+            'sha256': assets.get(f'{name}.sha256'), 'sig': assets.get(f'{name}.sig')}
+
+
+def verify(pkg, sha_text, sig, key=KEY):
+    """Prüfsumme und Ed25519-Signatur des Pakets prüfen (wie bei Startklar)."""
+    expected = (sha_text.split() or [''])[0].lower()
+    if not re.fullmatch(r'[0-9a-f]{64}', expected) \
+            or hashlib.sha256(Path(pkg).read_bytes()).hexdigest() != expected:
+        raise RuntimeError('Prüfsumme des Update-Pakets stimmt nicht.')
+    exe = shutil.which('openssl')
+    if not exe:
+        raise RuntimeError('openssl fehlt – die Signatur lässt sich nicht prüfen.')
+    r = subprocess.run([exe, 'pkeyutl', '-verify', '-pubin', '-inkey', str(key), '-rawin',
+                        '-in', str(pkg), '-sigfile', str(sig)],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or 'Success' not in r.stdout:
+        raise RuntimeError('Signatur des Update-Pakets ist ungültig.')
 
 
 def is_git():
@@ -163,11 +186,20 @@ def install(info):
             raise RuntimeError(f'Der Git-Stand enthält Version {info["version"]} noch nicht '
                                f'(vorhanden: {got}). Bitte Branch prüfen.')
         return
+    signed = KEY.exists()
+    if signed and not (info.get('is_asset') and info.get('sha256') and info.get('sig')):
+        raise RuntimeError('Das Release ist nicht signiert.')
     accept = 'application/octet-stream' if info.get('is_asset') else 'application/vnd.github+json'
     with tempfile.TemporaryDirectory() as tmp:
         pkg = Path(tmp) / 'paket.tar.gz'
         with _get(info['tarball'], info.get('token'), accept) as r, open(pkg, 'wb') as f:
             shutil.copyfileobj(r, f)
+        if signed:
+            sig = Path(tmp) / 'paket.sig'
+            with _get(info['sig'], info.get('token'), accept) as r:
+                sig.write_bytes(r.read(4096))
+            with _get(info['sha256'], info.get('token'), accept) as r:
+                verify(pkg, r.read(4096).decode('ascii', 'replace'), sig)
         out = Path(tmp) / 'x'
         with tarfile.open(pkg) as t:
             t.extractall(out, filter='data')
@@ -175,6 +207,9 @@ def install(info):
                     if (p.parent / 'installieren.sh').exists()), None)
         if not src:
             raise RuntimeError('Paket enthält kein Emoji-Panel')
+        # ein altes, echt signiertes Paket darf nicht als neue Version untergeschoben werden
+        if signed and (src / 'version.py').read_text().split("'")[1] != info['version']:
+            raise RuntimeError('Das Paket enthält eine andere Version als das Release.')
         shutil.copytree(src, APP_DIR, dirs_exist_ok=True)
         for name in ('emoji-panel', 'installieren.sh', 'deinstallieren.sh', 'emojipanel.py'):
             p = APP_DIR / name

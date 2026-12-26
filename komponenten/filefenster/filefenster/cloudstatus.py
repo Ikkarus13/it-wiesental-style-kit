@@ -10,13 +10,16 @@ mit dem Signal "Changed". Ohne onedrive-mint bleibt alles still.
     state(path, is_dir) -> "cloud" | "local" | "pinned" | "sync" | "error" | None
     in_cloud(path), label(state), pixbuf(state, size), with_overlay(pb, state, size)
     connect(callback)  – callback(paths) bei Änderungen (schwache Referenz)
-    menu_state(paths), set_pinned(paths, value), free_up(paths), open_online(path)
+    menu_state(paths, are_dirs), set_pinned(paths, value), free_up(paths), open_online(path)
 """
+import collections
 import os
 import sys
 import weakref
 
 from gi.repository import GdkPixbuf, Gio, GLib, Gtk
+
+from . import mounts
 
 ODM_LIB = os.path.expanduser("~/.local/share/onedrive-mint")
 try:
@@ -32,7 +35,9 @@ _dirs = {}          # Ordnerpfad -> Zustand (vom Dienst)
 _pending = set()
 _listeners = []
 _pix = {}
-_over = {}
+_over = collections.OrderedDict()   # (Pixbuf, Zustand, Grösse) -> mit Emblem
+_over_bytes = 0
+OVER_BYTES = 64 * 1024 * 1024
 
 
 _FUSE = os.path.join(GLib.get_user_runtime_dir(), "gvfs") + "/"
@@ -56,10 +61,10 @@ def _locate(path):
         return None, None
     try:
         view, rel = rt.find(path)
-        # realpath fragt jede Pfadstufe ab – bei Netzwerkfreigaben (gvfs-FUSE)
-        # blockiert das die Oberfläche; OneDrive liegt nie dort
+        # nicht os.path.realpath: das fragt jede Pfadstufe ab und blockiert auf
+        # Netzlaufwerken die Oberfläche (Netzwerkfreigaben über gvfs: OneDrive liegt nie dort)
         if view is None and not path.startswith(_FUSE):
-            real = os.path.realpath(path)
+            real = mounts.real(path)
             if real != path:
                 view, rel = rt.find(real)
     except Exception:
@@ -129,12 +134,12 @@ def with_overlay(pb, st, size):
     """Status unten links auf das Symbol (Symbolansichten, wie Windows)."""
     if pb is None or not st:
         return pb
+    global _over_bytes
     key = (pb, st, size)
     out = _over.get(key)
     if out is not None:
+        _over.move_to_end(key)
         return out
-    if len(_over) > 3000:
-        _over.clear()
     s = max(12, min(32, size // 3))
     em = pixbuf(st, s)
     if em is None:
@@ -145,7 +150,23 @@ def with_overlay(pb, st, size):
     y = max(0, out.get_height() - s)
     em.composite(out, 0, y, s, s, 0, y, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
     _over[key] = out
+    _over_bytes += _cost(pb, out)
+    while _over_bytes > OVER_BYTES and len(_over) > 1:
+        k, old = _over.popitem(last=False)
+        _over_bytes -= _cost(k[0], old)
     return out
+
+
+def _cost(pb, out):
+    return pb.get_byte_length() + out.get_byte_length()
+
+
+def forget_overlays(pixbufs):
+    """Varianten dieser Vorschaubilder freigeben (verdrängt oder Tab geschlossen)."""
+    global _over_bytes
+    pixbufs = set(pixbufs)
+    for k in [k for k in _over if k[0] in pixbufs]:
+        _over_bytes -= _cost(k[0], _over.pop(k))
 
 
 # ----------------------------------------------------------------------
@@ -218,18 +239,19 @@ def _notify(paths):
             print("[filefenster] OneDrive-Status:", exc)
 
 
-def menu_state(paths):
-    """(alle immer behalten, etwas lokal) oder None, wenn nicht alle in OneDrive."""
+def menu_state(paths, are_dirs):
+    """(alle immer behalten, etwas lokal) oder None, wenn nicht alle in OneDrive.
+    are_dirs: je Pfad, ob es ein Ordner ist (hier nachfragen könnte hängen)."""
     if not paths or _st is None:
         return None
     all_pinned, any_local = True, False
-    for p in paths:
+    for p, folder in zip(paths, are_dirs):
         view, rel = _locate(p)
         if view is None or not rel:
             return None
         try:
             all_pinned &= view.pins.is_pinned(rel)
-            st = view.dir_state_quick(rel) if os.path.isdir(p) else view.file_state(rel)
+            st = view.dir_state_quick(rel) if folder else view.file_state(rel)
         except Exception:
             return None
         any_local |= st != _st.CLOUD

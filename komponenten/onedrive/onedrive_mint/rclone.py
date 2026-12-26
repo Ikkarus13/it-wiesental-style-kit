@@ -1,6 +1,7 @@
 """rclone-Anbindung: Binary finden, Anmeldung, Mount-Prozess, Remote-Control-API."""
 
 import base64
+import errno
 import json
 import os
 import re
@@ -343,42 +344,81 @@ def is_auth_error(msg):
 MOUNT_TIMEOUT = 180
 
 
-def rescue_local_files(mount_path, acc_id):
-    """Inhalt des (nicht eingehaengten) Mount-Ordners in einen Rettungsordner verschieben."""
-    dest = base = os.path.join(config.STATE_DIR, "gerettet", acc_id,
-                               time.strftime("%Y-%m-%d_%H-%M-%S"))
+def free_mountpoint(path):
+    """Alte Einhaengung loesen. Haengt danach immer noch etwas dort, wird abgebrochen: Aufraeumen
+    oder Retten wuerde sonst im echten OneDrive loeschen bzw. verschieben."""
+    if is_stale_mount(path) or is_mounted(path):
+        unmount(path)
+        time.sleep(0.5)
+    if is_stale_mount(path) or is_mounted(path):
+        raise OSError(f"{path} ist noch eingehängt und liess sich nicht lösen. "
+                      "Es wird später erneut versucht.")
+
+
+def rescue_base(acc_id):
+    return os.path.join(config.STATE_DIR, "gerettet", acc_id)
+
+
+def rescued_dirs(acc_id):
+    """Alle Rettungsordner eines Kontos, auch aus frueheren Laeufen."""
+    base = rescue_base(acc_id)
+    try:
+        return sorted(p for p in (os.path.join(base, n) for n in os.listdir(base))
+                      if os.path.isdir(p) and not os.path.islink(p))
+    except OSError:
+        return []
+
+
+def rescue_local_files(path, acc_id):
+    """Den (nicht eingehaengten) Ordner als Ganzes in einen Rettungsordner umbenennen; path gibt
+    es danach nicht mehr. Der Kernel verweigert das Umbenennen (EBUSY), wenn dort inzwischen etwas
+    eingehaengt ist – so kann nie Inhalt des echten OneDrive erwischt werden. Leere Unterordner
+    werden erst im Rettungsordner entfernt. Gibt den Rettungsordner zurueck, None wenn er leer war."""
+    dest = base = os.path.join(rescue_base(acc_id), time.strftime("%Y-%m-%d_%H-%M-%S"))
     n = 2
     while os.path.exists(dest):
         dest, n = f"{base}-{n}", n + 1
-    os.makedirs(dest)
-    for name in os.listdir(mount_path):
-        shutil.move(os.path.join(mount_path, name), os.path.join(dest, name))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        os.rename(path, dest)
+    except OSError as e:
+        if e.errno == errno.EBUSY:
+            raise OSError(f"{path} wird gerade eingehängt. Es wird später erneut versucht.") from e
+        if e.errno != errno.EXDEV:
+            raise
+        # anderes Dateisystem: vorhandene Unterordner als Ganzes verschieben
+        os.makedirs(dest)
+        for name in os.listdir(path):
+            if is_mounted(path):
+                raise OSError(f"{path} wurde inzwischen eingehängt.") from e
+            shutil.move(os.path.join(path, name), os.path.join(dest, name))
+        os.rmdir(path)
+    if prune_empty_dirs(dest):
+        os.rmdir(dest)
+        return None
     return dest
 
 
 def link_mountpoint(acc):
     """Sichtbaren Ordner (~/OneDrive - …) als Verknuepfung auf den versteckten Einhaengepunkt
     anlegen. Ein Einhaengeordner aus Version 1.1 wird ersetzt; lag darin etwas, wird es gerettet
-    und der Rettungsordner zurueckgegeben."""
+    (siehe rescue_local_files)."""
     link, real = acc.mount_path, acc.real_path
     os.makedirs(real, exist_ok=True)
-    rescued = None
     if os.path.islink(link):
         if os.readlink(link) == real:
-            return None
+            return
         os.unlink(link)
     elif os.path.isdir(link):
-        if is_stale_mount(link) or is_mounted(link):
-            unmount(link)
-            time.sleep(0.5)
-        if not prune_empty_dirs(link):
-            rescued = rescue_local_files(link, acc.id)
-        os.rmdir(link)
+        free_mountpoint(link)
+        if os.listdir(link):
+            rescue_local_files(link, acc.id)
+        else:
+            os.rmdir(link)
     elif os.path.lexists(link):
         raise OSError(f"{link} ist eine Datei – bitte umbenennen oder entfernen.")
     os.makedirs(os.path.dirname(link), exist_ok=True)
     os.symlink(real, link)
-    return rescued
 
 
 class Mount:
@@ -398,9 +438,9 @@ class Mount:
         self._stop = threading.Event()
         self._wake = threading.Event()    # Netz wieder da -> Wartezeit abbrechen
         self._thread = None
+        self._proc_lock = threading.Lock()   # Starten und Beenden von rclone nie gleichzeitig
         self._restarts = 0
         self._nonempty = 0       # Fehlversuche, weil kurz vor dem Einhaengen etwas angelegt wurde
-        self.rescued = None      # Ordner mit geretteten lokalen Dateien
 
     # -- Lebenszyklus
 
@@ -420,9 +460,10 @@ class Mount:
         self._wake.clear()
 
     def stop(self, timeout=15):
-        self._stop.set()
+        with self._proc_lock:      # danach startet der Ueberwacher kein rclone mehr
+            self._stop.set()
+            p = self.proc
         self._wake.set()
-        p = self.proc
         if p and p.poll() is None:
             p.send_signal(signal.SIGTERM)
             try:
@@ -431,6 +472,8 @@ class Mount:
                 p.kill()
         if is_mounted(self.account.real_path) or is_stale_mount(self.account.real_path):
             unmount(self.account.real_path)
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
 
     @property
     def running(self):
@@ -438,16 +481,15 @@ class Mount:
 
     def _prepare_mountpoint(self):
         path = self.account.real_path
-        if is_stale_mount(path) or is_mounted(path):
-            unmount(path)
-            time.sleep(0.5)
+        free_mountpoint(path)
         os.makedirs(path, exist_ok=True)
-        self.rescued = link_mountpoint(self.account) or self.rescued
-        if not prune_empty_dirs(path):
+        link_mountpoint(self.account)
+        if os.listdir(path):
             # Dateien, die vor dem Verbinden lokal im Ordner gespeichert wurden (z. B. direkt
             # nach der Anmeldung). Nicht ueberdecken, sondern sichern und nach dem Verbinden
             # in OneDrive uebernehmen (siehe Engine.merge_rescued).
-            self.rescued = rescue_local_files(path, self.account.id)
+            rescue_local_files(path, self.account.id)
+            os.makedirs(path, exist_ok=True)
 
     def _args(self):
         acc, s = self.account, self.settings
@@ -508,9 +550,12 @@ class Mount:
                 self._stop.wait(30)
                 continue
             self._rotate_log()
-            self.proc = subprocess.Popen(args, env=self._env,
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.PIPE, text=True)
+            with self._proc_lock:
+                if self._stop.is_set():
+                    break
+                self.proc = subprocess.Popen(args, env=self._env,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.PIPE, text=True)
             if self._wait_ready():
                 self.error = ""
                 self._restarts = 0

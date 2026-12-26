@@ -5,19 +5,19 @@
     "ref": "49e30de"
   },
   "emoji-panel": {
-    "version": "1.1.1",
+    "version": "1.1.2",
     "quelle": "Ikkarus13/emoji-panel",
-    "ref": "dd26bafdcf08"
+    "ref": "8a32c990c6c2"
   },
   "filefenster": {
-    "version": "0.16.4",
+    "version": "0.16.5",
     "quelle": "Ikkarus13/filefenster",
-    "ref": "b9667a9b0440"
+    "ref": "a493e032c0ca"
   },
   "onedrive": {
-    "version": "2.6.0",
+    "version": "2.6.1",
     "quelle": "Ikkarus13/cloud-sync",
-    "ref": "97b4f573c9df"
+    "ref": "4a8599febd35"
   },
   "pwa-link-organizer": {
     "version": "1.2.3",
@@ -25,23 +25,23 @@
     "ref": "0a0a7f14ff5a"
   },
   "pwa-notifications": {
-    "version": "1.5.1",
+    "version": "1.5.2",
     "quelle": "Ikkarus13/pwa-notifications",
-    "ref": "e2a93da28009"
+    "ref": "102421e37d7d"
   },
   "pwa-tray": {
-    "version": "1.1.2",
+    "version": "1.1.3",
     "quelle": "Ikkarus13/pwa-tray",
-    "ref": "3ed4f9ae95e0"
+    "ref": "3a651fe8303f"
   },
   "startklar": {
-    "version": "0.4.1",
+    "version": "0.4.2",
     "quelle": "Ikkarus13/startklar",
-    "ref": "05faf073d472"
+    "ref": "ef5eb21fdb7f"
   },
   "tray-collapse": {
-    "version": "f19bfc9",
+    "version": "6ec6e6c",
     "quelle": "Ikkarus13/tray-collapse",
-    "ref": "f19bfc94c44c"
+    "ref": "6ec6e6c9db64"
   }
 }

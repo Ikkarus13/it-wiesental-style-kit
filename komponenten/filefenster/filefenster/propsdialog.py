@@ -18,7 +18,7 @@ import threading
 
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
-from . import icons, places
+from . import icons, mounts, places
 
 _WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 _MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
@@ -337,6 +337,8 @@ class PropertiesDialog(Gtk.Window):
         self._counter = None
         self._count_timer = 0
         self._block = False
+        self._parent = parent
+        self._destroyed = False
         self._desired = {}          # bit -> bool (nur vom Nutzer geänderte Bits)
         self._hidden_touched = False
         self._hidden_value = False
@@ -863,15 +865,33 @@ class PropertiesDialog(Gtk.Window):
                         return False
         return True
 
-    def _apply(self):
+    def _apply(self, done=None):
+        """Übernehmen → True/False. OneDrive/Netzlaufwerk: im Hintergrund (gibt None
+        zurück), danach done(True/False) – ausser der Dialog wurde inzwischen geschlossen."""
         plan = self._plan()
         if not plan:
             return True
         if not self._validate(plan):
             return False
-        errors = []
+        if not _any_slow(self.gfiles):
+            return self._applied(*self._change(plan))
+
+        def deliver(result):
+            ok = self._applied(*result)
+            if done and not self._destroyed:
+                done(ok)
+            return False
+        for w in (self.notebook, self.btn_ok, self.btn_apply):
+            w.set_sensitive(False)
+        threading.Thread(target=lambda: GLib.idle_add(deliver, self._change(plan)), daemon=True).start()
+        return None
+
+    def _change(self, plan):
+        """Rechte und Namen ändern (evtl. im Hilfsthread, fasst keine Widgets an)
+        → (Dateien, Infos, Fehler)."""
+        gfiles, errors = list(self.gfiles), []
         for i, new_mode, new_name in plan:
-            g = self.gfiles[i]
+            g = gfiles[i]
             label = self._names()[i]
             if new_mode is not None:
                 try:
@@ -881,33 +901,53 @@ class PropertiesDialog(Gtk.Window):
                     errors.append(f"{label}: {exc.message}")
             if new_name is not None:
                 try:
-                    self.gfiles[i] = g.set_display_name(new_name, None)
+                    gfiles[i] = self._rename(g, i, new_name)
                 except GLib.Error as exc:
                     if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.EXISTS):
                         errors.append(f'Es ist bereits eine Datei mit dem Namen "{new_name}" '
                                       'vorhanden.')
                     else:
                         errors.append(f"{label}: {exc.message}")
-        self._reload()
-        if errors:
-            message(self, "\n".join(errors), kind="error")
-            return False
-        return True
-
-    def _reload(self):
         infos = []
-        for g, old in zip(self.gfiles, self.infos):
+        for g, old in zip(gfiles, self.infos):
             try:
                 infos.append(g.query_info(_ATTRS, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None))
             except GLib.Error:
                 infos.append(old)
-        self.infos = infos
-        self._desired = {}
-        self._hidden_touched = False
-        self._build_pages(self.notebook.get_current_page())
+        return gfiles, infos, errors
+
+    def _applied(self, gfiles, infos, errors):
+        parent = self
+        if self._destroyed:         # inzwischen geschlossen: nur noch Fehler melden
+            parent = self._parent
+            if isinstance(parent, Gtk.Window) and not parent.get_realized():
+                parent = None       # auch das Hauptfenster ist zu
+        else:
+            self.gfiles, self.infos = gfiles, infos
+            self._desired = {}
+            self._hidden_touched = False
+            self.notebook.set_sensitive(True)
+            self.btn_ok.set_sensitive(True)
+            self._build_pages(self.notebook.get_current_page())
+        if errors:
+            message(parent, "\n".join(errors), kind="error")
+            return False
+        return True
+
+    def _rename(self, g, i, new_name):
+        """Umbenennen. Ist der echte Name kein gültiges UTF-8, zeigt der Dialog nur eine
+        Ersatzschreibweise: „Versteckt“ ändert dann nur den Punkt am echten Namen."""
+        name, shown = self.infos[i].get_name(), self._names()[i]
+        if name and name != shown and new_name.lstrip(".") == shown.lstrip("."):
+            name = ("." if new_name.startswith(".") else "") + name.lstrip(".")
+            target = g.get_parent().get_child(name)
+            g.move(target, Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE | Gio.FileCopyFlags.NOFOLLOW_SYMLINKS,
+                   None, None, None)
+            return target
+        return g.set_display_name(new_name, None)
 
     def _on_ok(self, *_):
-        if self._apply():
+        if self._apply(done=lambda ok: ok and self.destroy()):
             self.destroy()
 
     def _on_key(self, _w, event):
@@ -946,6 +986,7 @@ class PropertiesDialog(Gtk.Window):
             self._val["content"].set_text(_count_text(c.files, c.dirs))
 
     def _on_destroy(self, *_):
+        self._destroyed = True
         self._cancel.set()
         if self._count_timer:
             GLib.source_remove(self._count_timer)
@@ -955,13 +996,35 @@ class PropertiesDialog(Gtk.Window):
 def show_properties(parent_window, gfiles):
     """Eigenschaften-Dialog für eine Liste von Gio.File öffnen (nicht modal)."""
     gfiles = [g for g in (gfiles or []) if g is not None]
-    good, infos, failed = [], [], []
-    for g in gfiles:
-        try:
-            infos.append(g.query_info(_ATTRS, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None))
-            good.append(g)
-        except GLib.Error as exc:
-            failed.append(exc.message)
+
+    def query():
+        good, infos, failed = [], [], []
+        for g in gfiles:
+            try:
+                infos.append(g.query_info(_ATTRS, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None))
+                good.append(g)
+            except GLib.Error as exc:
+                failed.append(exc.message)
+        return good, infos, failed
+
+    if not _any_slow(gfiles):
+        return _show(parent_window, *query())
+
+    # OneDrive/Netzlaufwerk: kann hängen → im Hintergrund, Dialog kommt danach (gibt None zurück)
+    def deliver(result):
+        if not (isinstance(parent_window, Gtk.Window) and parent_window.in_destruction()):
+            _show(parent_window, *result)
+        return False
+    threading.Thread(target=lambda: GLib.idle_add(deliver, query()), daemon=True).start()
+    return None
+
+
+def _any_slow(gfiles):
+    folders = {os.path.dirname(g.get_path() or "") for g in gfiles}
+    return any(not d or mounts.slow(d) for d in folders)
+
+
+def _show(parent_window, good, infos, failed):
     if not good:
         if failed:
             message(parent_window, failed[0], kind="error")

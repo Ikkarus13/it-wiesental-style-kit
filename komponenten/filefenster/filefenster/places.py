@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import threading
 
 from gi.repository import Gio, GLib
 
@@ -499,21 +500,70 @@ def _removable(vol):
                                   or drive.can_eject())
 
 
+STAT_WAIT = 0.5       # so lange darf ein Laufwerk die Oberfläche höchstens aufhalten
+_stat_done = {}       # Pfad → (statvfs, st_dev) oder False (nicht lesbar)
+_stat_busy = {}       # Pfad → Event einer noch laufenden Abfrage
+
+
+def _disk_values(path):
+    """(statvfs, st_dev) eines Laufwerks, False = nicht lesbar, None = antwortet nicht
+    (hängende Freigabe/FUSE) – dann der letzte bekannte Wert. Gefragt wird im
+    Hintergrund, sonst fröre das Fenster mit dem Laufwerk ein."""
+    ready, hanging = _stat_busy.get(path), True
+    if ready is None:
+        ready, hanging = threading.Event(), False
+        _stat_busy[path] = ready
+
+        def work(ready=ready):
+            try:
+                val = os.statvfs(path), os.stat(path).st_dev
+            except OSError:
+                val = False
+            _stat_done[path] = val
+            _stat_busy.pop(path, None)
+            ready.set()
+        threading.Thread(target=work, name="filefenster-disk", daemon=True).start()
+    if ready.wait(0 if hanging else STAT_WAIT):
+        return _stat_done[path]
+    return _stat_done.get(path)
+
+
+def _mount_sources():
+    """Einhängepunkt → (Quelle, Dateisystem) aus /proc (fragt die Laufwerke nicht)."""
+    out = {}
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="surrogateescape") as fh:
+            for line in fh:
+                src, target, fstype = line.split(" ")[:3]
+                target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), target)
+                out[target] = (src, fstype)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def drives():
     """Laufwerke für "Dieser PC": dicts mit label, uri, path, kind, total, free, mount."""
     out = []
     seen_devs = set()
+    sources = _mount_sources()
 
     def add(label, path, kind, mount=None):
-        try:
-            st = os.statvfs(path)
-            dev = os.stat(path).st_dev
-        except OSError:
+        values = _disk_values(path)
+        if values is False:
             return
+        if values is None:       # antwortet nicht: ohne Grösse anzeigen
+            out.append({"label": label, "uri": uri_for_path(path), "path": path,
+                        "kind": kind, "total": 0, "free": 0, "mount": mount})
+            return
+        st, dev = values
         total = st.f_blocks * st.f_frsize
         free = st.f_bavail * st.f_frsize
-        # gleiche Partition (auch Btrfs-Subvolumes: andere st_dev, gleiche Werte) nur einmal
-        key = (st.f_blocks, st.f_bfree, st.f_files)
+        # gleiche Partition (auch Btrfs-Subvolumes: andere st_dev, gleiche Werte) nur einmal –
+        # zwei gleiche leere Sticks haben dieselben Werte, aber verschiedene Geräte
+        src, fstype = sources.get(path, ("", ""))
+        device = src if src.startswith("/dev/") and fstype != "btrfs" else None
+        key = (st.f_blocks, st.f_bfree, st.f_files, device)
         if dev in seen_devs or key in seen_devs:
             return
         seen_devs.add(dev)

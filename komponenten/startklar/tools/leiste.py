@@ -2,7 +2,8 @@
 """Startknopf in der Cinnamon-Leiste einsetzen bzw. das alte Menü zurückholen.
 
     leiste.py ersetzen SICHERUNG   altes Menü-Applet durch startklar@sascha ersetzen
-    leiste.py zurueck SICHERUNG    vorherige Belegung wiederherstellen
+    leiste.py zurueck SICHERUNG    Startknopf wieder durch das alte Menü ersetzen
+                                   (alles andere in der Leiste bleibt, wie es ist)
     leiste.py entfernen            startklar@sascha aus der Leiste nehmen
     leiste.py ist-drin             Exit 0, wenn der Startknopf in der Leiste ist
 
@@ -70,12 +71,36 @@ def restore(backup):
             old = [line.strip() for line in f if line.strip()]
     except OSError:
         old = None
-    if old:
-        s.set_strv("enabled-applets", old)
-        os.unlink(backup)
-        print("Leiste wiederhergestellt.")
+    menu = next((p for p in map(parse, old or []) if p and p[3] in MENUS), None)
+    if menu is None:
+        remove()                    # ohne Sicherung oder ohne altes Menü eingesetzt
     else:
-        remove()
+        applets = list(s.get_strv("enabled-applets"))
+        others = [a for a in applets if (parse(a) or [None] * 5)[3] != UUID]
+        # weitere Menüs von damals (z. B. zweite Leiste) ersetzen das getauschte nicht
+        damals = [p[3:5] for p in map(parse, old) if p and p[3] in MENUS and p != menu]
+        if any(p[3] in MENUS and p[3:5] not in damals for p in map(parse, others) if p):
+            out = others            # ein Menü ist schon (wieder) in der Leiste
+        else:
+            used = {p[4] for p in map(parse, others) if p}
+            if menu[4] in used:     # Nummer inzwischen anderweitig vergeben
+                ids = [int(i) for i in used if i.isdigit()]
+                menu[4] = str(max(ids + [s.get_int("next-applet-id") - 1]) + 1)
+                s.set_int("next-applet-id", int(menu[4]) + 1)
+            out, done = [], False
+            for a in applets:
+                p = parse(a)
+                if not p or p[3] != UUID:
+                    out.append(a)
+                elif not done:      # an die Stelle, wo der Startknopf heute sitzt
+                    out.append(":".join(p[:3] + menu[3:]))
+                    done = True
+            if not done:            # Startknopf von Hand entfernt: alter Platz
+                out.append(":".join(menu))
+        s.set_strv("enabled-applets", out)
+        print("Altes Menü ist wieder in der Leiste.")
+    if old:
+        os.unlink(backup)
     Gio.Settings.sync()
 
 

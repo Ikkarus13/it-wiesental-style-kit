@@ -141,8 +141,9 @@ class SettingsWindow(Gtk.Window):
         if desc:
             texts.pack_start(ui.label(desc, "sub"), False, False, 0)
         row.pack_start(texts, True, True, 0)
-        control.set_valign(Gtk.Align.CENTER)
-        row.pack_end(control, False, False, 0)
+        if control is not None:
+            control.set_valign(Gtk.Align.CENTER)
+            row.pack_end(control, False, False, 0)
         self.box.pack_start(row, False, False, 0)
         return row
 

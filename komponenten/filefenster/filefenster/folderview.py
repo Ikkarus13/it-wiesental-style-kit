@@ -27,7 +27,8 @@ import gi
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, PangoCairo  # noqa: E402
 
-from . import archive, cloudstatus, columns, diskimage, dnd, fileops, icons, metadata, places, theme  # noqa: E402
+from . import archive, cloudstatus, columns, diskimage, dnd, fileops, icons, metadata, mounts, places  # noqa: E402
+from . import theme, undo  # noqa: E402
 from . import host as host_mod  # noqa: E402
 from .menu import WinMenu  # noqa: E402
 from .search import SearchJob  # noqa: E402
@@ -136,7 +137,8 @@ def group_of(column, info, today):
 
 
 LOAD_BLOCK = 500
-FLUSH_INTERVAL_US = 400_000
+FLUSH_INTERVAL_US = 400_000    # Zwischenstand beim Laden; grosse Ordner seltener:
+FLUSH_FACTOR = 5                # Pause mindestens so viel Mal so lang wie der letzte Aufbau
 MONITOR_DELAY_MS = 250
 TYPEAHEAD_US = 1_000_000
 FADE_ALPHA = 120
@@ -476,83 +478,154 @@ def _make_thumbnail(job):
     return None
 
 
+THUMB_BYTES = 128 * 1024 * 1024      # Vorschaubilder je Tab (256 px: rund 500 Stück)
+
+
 class _ThumbLoader:
-    """Ein Arbeitsthread; Ergebnisse per GLib.idle_add an deliver(ckey, pixbuf)."""
+    """Ein Arbeitsthread; Ergebnisse per GLib.idle_add an deliver(ckey, pixbuf, verdrängt).
+    Erzeugt nur, was want() zuletzt verlangt hat (sichtbare Zeilen und etwas Rand). Was
+    aus dem Speicher fällt, meldet verdrängt ({ckey: pixbuf}) – die Zeile muss es
+    loslassen, sonst begrenzt THUMB_BYTES nichts."""
 
     def __init__(self, deliver):
         self._deliver = deliver
         self._cv = threading.Condition()
         self._queue = collections.deque()
-        self._prio = collections.deque()
-        self._queued = set()
-        self._gen = 0
+        self._wanted = frozenset()
         self._stop = False
         self._thread = None
-        self.cache = collections.OrderedDict()
+        self.cache = collections.OrderedDict()      # ckey → (pixbuf, Bytes)
+        self._bytes = 0
         self.failed = set()
+        self.overlay = False    # Zeilen halten zusätzlich eine Kopie mit OneDrive-Emblem
 
     def cached(self, ckey):
         with self._cv:
-            pb = self.cache.get(ckey)
-            if pb is not None:
-                self.cache.move_to_end(ckey)
-            return pb
+            return self.cache.get(ckey, (None,))[0]
 
-    def request(self, ckey, job, front=False):
+    def want(self, jobs):
+        """jobs: [(ckey, job)], Wichtigstes zuerst – ersetzt, was noch wartet."""
         with self._cv:
-            if ckey in self.cache or ckey in self.failed:
-                return
-            if front:
-                self._prio.append((self._gen, ckey, job))
-            elif ckey in self._queued:
-                return
-            else:
-                self._queue.append((self._gen, ckey, job))
-            self._queued.add(ckey)
-            self._cv.notify()
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, daemon=True)
-                self._thread.start()
-
-    def reset(self):
-        with self._cv:
-            self._gen += 1
+            self._wanted = frozenset(c for c, _j in jobs)
             self._queue.clear()
-            self._prio.clear()
-            self._queued.clear()
+            for ckey, job in jobs:
+                if ckey in self.cache:
+                    self.cache.move_to_end(ckey)
+                elif ckey not in self.failed:
+                    self._queue.append((ckey, job))
+            if self._queue and not self._stop:
+                self._cv.notify()
+                if self._thread is None:
+                    self._thread = threading.Thread(target=self._run, daemon=True)
+                    self._thread.start()
 
     def stop(self):
+        """Anhalten und alles freigeben → die bisherigen Pixbufs."""
         with self._cv:
             self._stop = True
             self._queue.clear()
-            self._prio.clear()
+            old = [pb for pb, _n in self.cache.values()]
+            self.cache.clear()
+            self._bytes = 0
             self._cv.notify()
+            return old
 
     def _run(self):
         while True:
             with self._cv:
-                while not self._queue and not self._prio and not self._stop:
+                while not self._queue and not self._stop:
                     self._cv.wait()
                 if self._stop:
                     return
-                gen, ckey, job = (self._prio.pop() if self._prio else self._queue.popleft())
-                self._queued.discard(ckey)
-                if gen != self._gen or ckey in self.cache or ckey in self.failed:
+                ckey, job = self._queue.popleft()
+                if ckey in self.cache or ckey in self.failed:
                     continue
             try:
                 pb = _make_thumbnail(job)
             except Exception:
                 pb = None
             with self._cv:
-                if gen != self._gen:
-                    continue
+                if self._stop:
+                    return
                 if pb is None:
                     self.failed.add(ckey)
                     continue
-                self.cache[ckey] = pb
-                while len(self.cache) > 1500:
-                    self.cache.popitem(last=False)
-            GLib.idle_add(self._deliver, ckey, pb)
+                n = pb.get_byte_length() + (pb.get_width() * pb.get_height() * 4 if self.overlay else 0)
+                self.cache[ckey] = (pb, n)
+                self._bytes += n
+                gone = {}
+                if self._bytes > THUMB_BYTES:
+                    for old in list(self.cache):        # am längsten nicht mehr sichtbar zuerst
+                        if self._bytes <= THUMB_BYTES:
+                            break
+                        if old != ckey and old not in self._wanted:
+                            gone[old], n = self.cache.pop(old)
+                            self._bytes -= n
+            GLib.idle_add(self._deliver, ckey, pb, gone)
+
+
+# ---------------------------------------------------------------------------
+# Dateiinfos an langsamen Orten
+# ---------------------------------------------------------------------------
+def _query_info(gf):
+    """Infos einer Datei oder None (gibt es nicht mehr). Kaputte Verknüpfung: die selbst."""
+    for flags in (Gio.FileQueryInfoFlags.NONE, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS):
+        try:
+            return gf.query_info(places.FILE_ATTRS, flags, None)
+        except GLib.Error:
+            pass
+    return None
+
+
+class _InfoLoader:
+    """Fragt Dateien in Hilfsthreads ab → deliver(lader, [(nr, gfile, info oder None)]) im
+    Hauptthread, sobald etwas da ist. Je Datei läuft höchstens eine Abfrage, eine neuere
+    kommt danach dran: Antworten derselben Datei überholen sich nie, und eine hängende
+    Datei belegt nur einen der Threads (die übrigen Änderungen kommen trotzdem an)."""
+    THREADS = 6
+
+    def __init__(self, deliver):
+        self._deliver = deliver
+        self._lock = threading.Lock()
+        self._waiting = collections.OrderedDict()   # URI → (nr, gfile)
+        self._busy = set()
+        self._ready = []
+        self._threads = 0
+
+    def request(self, nr, gfiles):
+        with self._lock:
+            for gf in gfiles:
+                self._waiting[gf.get_uri()] = (nr, gf)
+            new = min(len(self._waiting), self.THREADS - self._threads)
+            self._threads += new
+        for _i in range(new):
+            threading.Thread(target=self._run, name="filefenster-info", daemon=True).start()
+
+    def close(self):
+        with self._lock:
+            self._waiting.clear()
+
+    def _run(self):
+        while True:
+            with self._lock:
+                key = next((k for k in self._waiting if k not in self._busy), None)
+                if key is None:
+                    self._threads -= 1
+                    return
+                nr, gf = self._waiting.pop(key)
+                self._busy.add(key)
+            info = _query_info(gf)
+            with self._lock:
+                self._busy.discard(key)
+                self._ready.append((nr, gf, info))
+                if len(self._ready) == 1:
+                    GLib.idle_add(self._flush)
+
+    def _flush(self):
+        with self._lock:
+            ready, self._ready = self._ready, []
+        self._deliver(self, ready)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +858,9 @@ class FolderView(Gtk.Box):
         self._last_flush = 0
         self._shown_once = False
         self._select_after_load = None
+        self._is_reload = False
+        self._destroyed = False
+        self._reload_select = None   # nach dem Neuladen auswählen („Im Ordner anzeigen“)
         self._monitor = None
         self._pending_events = []
         self._monitor_timer = 0
@@ -809,6 +885,9 @@ class FolderView(Gtk.Box):
 
         self.store = Gtk.ListStore(str, str, GdkPixbuf.Pixbuf, Gio.FileInfo)
         self._thumbs = _ThumbLoader(self._on_thumb_ready)
+        self._thumb_tries = 0
+        self._epoch, self._infos = 0, _InfoLoader(self._on_infos)
+        self._new_epoch()
 
         self._build_tree()
         self._build_icons()
@@ -822,13 +901,14 @@ class FolderView(Gtk.Box):
         for view in (self.tree, self.iv):
             view.connect_after("draw", self._draw_groups)
         self._cloud, self._cloud_folder = {}, False
+        self._slow = (None, False)      # siehe _slow_location
         cloudstatus.connect(self._on_cloud_changed)
         self._rpress = None
         self._lpress = None          # Drücken auf Mehrfachauswahl (Ziehen oder Klick)
         self._band = None            # eigener Auswahlrahmen (Detailansicht, freie Fläche)
         self._band_timer = 0
         self._swallowed_at = 0
-        self._press_path = None
+        self._press_key = None
         self._drag_button = 1
         for view in (self.tree, self.iv):
             self._setup_dnd(view)
@@ -1060,8 +1140,10 @@ class FolderView(Gtk.Box):
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sw.add(iv)
         sw.connect("size-allocate", self._on_icon_sw_allocate)
-        sw.get_vadjustment().connect("value-changed", self._on_scrolled)
-        sw.get_hadjustment().connect("value-changed", self._on_scrolled)
+        for adj in (sw.get_vadjustment(), sw.get_hadjustment()):
+            adj.connect("value-changed", self._on_scrolled)
+            adj.connect("changed", self._on_scrolled)       # Layout fertig, Fenster grösser
+        iv.connect("map", self._on_scrolled)
         self.icon_sw = sw
 
     @staticmethod
@@ -1210,7 +1292,6 @@ class FolderView(Gtk.Box):
             fv = dict(self.host.config.get("folder_views") or {})
             fv[self.uri] = mode
             self.host.config.set("folder_views", fv)
-        self._thumbs.reset()
         self._apply_mode()
         self._rebuild(select=sel, cursor=cursor)
         self._schedule_state_changed()
@@ -1282,7 +1363,6 @@ class FolderView(Gtk.Box):
         self._collapsed = set()
         if mode != self.view_mode:
             self.view_mode = mode
-            self._thumbs.reset()
         self._apply_mode()
         self._update_sort_arrows()
         self._rebuild(select=sel, cursor=cursor)
@@ -1594,6 +1674,7 @@ class FolderView(Gtk.Box):
         self._cancel_rename()
         self._cancel_load()
         self._drop_monitor()
+        self._new_epoch()
         self._searching = False
         self.uri = uri
         self._gfile = Gio.File.new_for_uri(uri)
@@ -1601,10 +1682,12 @@ class FolderView(Gtk.Box):
         self._cloud = {}
         self._cloud_folder = cloudstatus.in_cloud(self._gfile.get_path())
         self._error = None
+        self._slow = (None, False)
         self._entries = {}
         self._pending_events = []
         self._pending_icons = {}
-        self._thumbs.reset()
+        self._thumbs.want([])
+        self._thumbs.overlay = self._cloud_folder
         self._shown_once = False
         # Ansicht und Sortierung dieses Ordners
         self.view_mode = self._mode_for_uri(uri)
@@ -1640,8 +1723,7 @@ class FolderView(Gtk.Box):
         self._fill_store()
         self._loading = True
         self._update_empty()
-        self._setup_monitor()
-        self._start_enumerate()
+        self._setup_monitor(then=self._start_enumerate)
         self._schedule_state_changed()
 
     def reload(self):
@@ -1649,12 +1731,11 @@ class FolderView(Gtk.Box):
             return
         if self.uri is None:
             return
-        sel, cursor = self._selected_keys(), self._cursor_key()
         self._cancel_load()
         self._loading = True
         self._error = None              # F5 nach behobenem Fehler: alte Meldung weg
         self._mount_tried = False       # … und Einhängen (Passwort) wieder anbieten
-        self._reload_keep = (sel, cursor, self._scroll_pos())
+        self._reload_select = None
         self._start_enumerate(reload=True)
         self._schedule_state_changed()
 
@@ -1683,7 +1764,9 @@ class FolderView(Gtk.Box):
         gen = self._gen
         self._cancellable = Gio.Cancellable()
         self._last_flush = GLib.get_monotonic_time()
+        self._flush_wait = FLUSH_INTERVAL_US
         self._is_reload = reload
+        self._reload_nr = self._info_nr
         # beim Neuladen bleibt die alte Liste gültig, bis alles da ist
         self._incoming = {} if reload else self._entries
         self._gfile.enumerate_children_async(
@@ -1721,10 +1804,11 @@ class FolderView(Gtk.Box):
                 gf = folder.get_child(info.get_name())
                 target[gf.get_uri()] = (gf, info)
             now = GLib.get_monotonic_time()
-            if not self._is_reload and (not self._shown_once or now - self._last_flush > FLUSH_INTERVAL_US):
+            if not self._is_reload and (not self._shown_once or now - self._last_flush > self._flush_wait):
                 self._shown_once = True
-                self._last_flush = now
                 self._rebuild(keep_selection=True, keep_scroll=True)
+                self._last_flush = GLib.get_monotonic_time()
+                self._flush_wait = max(FLUSH_INTERVAL_US, FLUSH_FACTOR * (self._last_flush - now))
             en.next_files_async(LOAD_BLOCK, GLib.PRIORITY_DEFAULT, self._cancellable,
                                 self._on_next_files, gen)
             return
@@ -1732,9 +1816,13 @@ class FolderView(Gtk.Box):
         self._loading = False
         if self._is_reload:
             self._entries = self._incoming
-            sel, cursor, scroll = getattr(self, "_reload_keep", ([], None, None))
-            self._rebuild(select=sel, cursor=cursor, scroll=scroll)
-        elif self._select_after_load:
+            self._info_floor = self._reload_nr      # ältere Einzelabfragen sind überholt
+            sel, self._reload_select = self._reload_select, None
+            if sel:
+                self._rebuild(select=sel, cursor=sel[0])
+            else:       # was jetzt markiert ist – nicht, was es zu Beginn des Ladens war
+                self._rebuild(keep_selection=True, keep_scroll=True)
+        elif self._select_after_load and not self._selected_keys():
             sel = self._select_after_load
             self._select_after_load = None
             self._rebuild(select=sel, cursor=sel[0])
@@ -1771,21 +1859,57 @@ class FolderView(Gtk.Box):
                 self._load_failed(exc, gen)
             return
         if gen == self._gen:
-            self._start_enumerate(reload=self._is_reload if hasattr(self, "_is_reload") else False)
+            self._start_enumerate(reload=self._is_reload)
             self._setup_monitor()
 
     # ======================================================================
     # Ordnerüberwachung
     # ======================================================================
-    def _setup_monitor(self):
+    def _setup_monitor(self, then=None):
+        """Überwachung anmelden, danach then() (erst dann auflisten: so fehlt keine Änderung).
+        Eingehängtes OneDrive/Netzlaufwerk: im Hilfsthread."""
         self._drop_monitor()
         self._mount_tried = False
-        try:
-            mon = self._gfile.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
-        except GLib.Error:
+        folder, gen, epoch = self._gfile, self._gen, self._epoch
+
+        def create():
+            try:
+                return folder.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            except GLib.Error:
+                return None
+
+        def use(mon):
+            if mon is not None:
+                mon.connect("changed", self._on_monitor_changed)
+                self._monitor = mon
+
+        if then is None or not self.uri.startswith("file:") or not self._slow_location():
+            use(create())
+            if then is not None:
+                then()
             return
-        mon.connect("changed", self._on_monitor_changed)
-        self._monitor = mon
+
+        def ready(mon):
+            if self._destroyed or epoch != self._epoch:     # inzwischen weggegangen
+                if mon is not None:
+                    mon.cancel()
+                return False
+            use(mon)
+            if gen == self._gen:
+                then()
+            else:
+                self.reload()       # inzwischen F5: ohne Überwachung aufgelistet
+            return False
+
+        def work():
+            # zuerst fragen: hängt das Laufwerk erst beim Anmelden, hält GIO dabei eine
+            # Sperre, auf die jede andere Ordnerüberwachung (Hauptthread) warten müsste
+            try:
+                folder.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None)
+            except GLib.Error:
+                pass
+            GLib.idle_add(ready, create())
+        threading.Thread(target=work, name="filefenster-monitor", daemon=True).start()
 
     def _drop_monitor(self):
         if self._monitor is not None:
@@ -1841,61 +1965,119 @@ class FolderView(Gtk.Box):
                     touched[other.get_uri()] = other
                     removed.discard(other.get_uri())
         if gone:
-            self.host.go_up()
+            # nur wenn der Tab diesen Ordner zeigt (nicht verborgen hinter „Dieser PC“ …)
+            if getattr(self.host, "location", self.uri) == self.uri:
+                self.host.go_up()
             return False
         if len(touched) > 400:
             self.reload()
             return False
 
-        def apply(updated, failed):
-            if self._renaming or self._loading:     # Antwort kam erst jetzt – später nachholen
-                self._pending_events.extend((E.DELETED, Gio.File.new_for_uri(u), None)
-                                            for u in removed | failed)
-                self._pending_events.extend((E.CHANGED, f, None) for f, _i in updated.values())
+        self._refresh_files(list(touched.values()), removed - touched.keys())
+        return False
+
+    # -- Einzelne Dateien nachfragen -----------------------------------
+    def _new_epoch(self):
+        """Anderer Ordner oder Suche: Antworten auf frühere Abfragen gehören nicht mehr hierher."""
+        self._epoch += 1
+        self._infos.close()
+        self._infos = _InfoLoader(self._on_infos)
+        self._info_nr = 0           # Laufnummer der letzten Abfrage/Entfernung
+        self._info_floor = 0        # Antworten bis zu dieser Nummer sind überholt …
+        self._info_done = {}        # … und je Datei bis zu dieser
+        self._info_waits = []       # [(nr, noch offene URIs, alle URIs, then)]
+
+    def _refresh_files(self, gfiles, removed=(), then=None):
+        """Zeilen von gfiles auf den Stand der Festplatte bringen (fehlt die Datei: entfernen),
+        removed gleich entfernen. Danach then(URIs, die jetzt da sind). Lokal sofort (gibt
+        True zurück), an langsamen Orten über _InfoLoader."""
+        if not self._slow_location():
+            updated, gone = {}, set(removed)
+            for gf in gfiles:
+                info = _query_info(gf)
+                if info is None:
+                    gone.add(gf.get_uri())
+                else:
+                    updated[gf.get_uri()] = (gf, info)
+            if updated or gone:
+                self._apply_entry_changes(gone, updated)
+            if then is not None and updated:
+                then(list(updated))
+            return True
+        if removed:
+            self._drop_entries(removed)
+        if gfiles:
+            self._info_nr += 1
+            uris = [gf.get_uri() for gf in gfiles]
+            if then is not None:
+                self._info_waits.append((self._info_nr, set(uris), uris, then))
+            self._infos.request(self._info_nr, gfiles)
+        return False
+
+    def _drop_entries(self, keys):
+        """Zeilen entfernen; Antworten auf frühere Abfragen bringen sie nicht zurück."""
+        self._info_nr += 1
+        self._info_done.update(dict.fromkeys(keys, self._info_nr))
+        self._apply_entry_changes(set(keys), {})
+
+    def _on_infos(self, loader, results):
+        if loader is not self._infos or self._destroyed:
+            return
+        updated, failed = {}, set()
+        for nr, gf, info in results:
+            key = gf.get_uri()
+            if nr <= max(self._info_floor, self._info_done.get(key, 0)):
+                continue
+            self._info_done[key] = nr
+            updated.pop(key, None)
+            failed.discard(key)
+            if info is None:
+                failed.add(key)
+            else:
+                updated[key] = (gf, info)
+        if updated or failed:
+            later = not self._searching and (self._renaming or (self._loading and self._is_reload))
+            if later:       # danach nochmals fragen, dann gilt der Stand von dann
+                self._pending_events.extend((Gio.FileMonitorEvent.CHANGED, Gio.File.new_for_uri(u), None)
+                                            for u in failed | updated.keys())
                 if not self._monitor_timer:
                     self._monitor_timer = GLib.timeout_add(MONITOR_DELAY_MS, self._flush_monitor)
-                return
-            self._apply_entry_changes(removed | failed, updated)
-        self._query_infos(list(touched.values()), apply)
-        return False
+            if not (later and self._renaming):
+                self._apply_entry_changes(failed, updated)
+        ready = []
+        for wait in list(self._info_waits):
+            wait[1].difference_update(gf.get_uri() for nr, gf, _i in results if nr >= wait[0])
+            if not wait[1]:
+                self._info_waits.remove(wait)
+                ready.append(wait)
+        for _nr, _open, uris, then in ready:
+            here = [u for u in uris if u in self._entries]
+            if here:
+                then(here)
 
     def _slow_location(self):
-        """Alles ausser lokalen Ordnern (Netzwerk, Archiv, Handy über MTP, Kamera …):
-        Abfragen können hängen → nie im Hauptthread."""
-        return not (self.uri or "").startswith(("file:", "trash:", "recent:"))
+        """Alles ausser lokalen Ordnern (Netzwerk, Archiv, Handy über MTP, Kamera …, auch
+        eingehängt wie OneDrive): Abfragen können hängen → nie im Hauptthread."""
+        uri = self.uri or ""
+        if self._slow[0] != uri:
+            path = self._gfile.get_path() if uri.startswith("file:") and self._gfile is not None else None
+            self._slow = (uri, not uri.startswith(("file:", "trash:", "recent:"))
+                          or self._cloud_folder or mounts.slow(path))
+        return self._slow[1]
 
-    def _query_infos(self, gfiles, done):
-        """Infos holen → done({uri: (gfile, info)}, {fehlgeschlagene uris}). Lokal
-        sofort; an Netzwerk-/Archivorten in einem Hilfsthread (ein hängender Server
-        soll das Fenster nicht einfrieren) – dann nur, wenn der Ordner noch derselbe ist.
-        Gibt True zurück, wenn done schon aufgerufen wurde."""
-        def query_all():
-            res, failed = {}, set()
-            for gf in gfiles:
-                try:
-                    info = gf.query_info(places.FILE_ATTRS, Gio.FileQueryInfoFlags.NONE, None)
-                except GLib.Error:
-                    try:
-                        info = gf.query_info(places.FILE_ATTRS,
-                                             Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
-                    except GLib.Error:
-                        failed.add(gf.get_uri())
-                        continue
-                res[gf.get_uri()] = (gf, info)
-            return res, failed
-
+    def _off_main(self, work, done):
+        """work() ausführen → done(Ergebnis, GLib.Error oder None): sofort, an langsamen
+        Orten in einem Hilfsthread."""
+        def run():
+            try:
+                return work(), None
+            except GLib.Error as exc:
+                return None, exc
         if not self._slow_location():
-            done(*query_all())
-            return True
-        folder = self._gfile
-
-        def deliver(res, failed):
-            if self._gfile is folder and not getattr(self, "_destroyed", False):
-                done(res, failed)
-            return False
-        threading.Thread(target=lambda: GLib.idle_add(deliver, *query_all()),
-                         name="filefenster-info", daemon=True).start()
-        return False
+            done(*run())
+            return
+        threading.Thread(target=lambda: GLib.idle_add(lambda r: done(*r) and False, run()),
+                         name="filefenster-datei", daemon=True).start()
 
     # ======================================================================
     # Zeilen
@@ -1957,6 +2139,7 @@ class FolderView(Gtk.Box):
                 keys.append(uri)
         if not keys:
             return
+        self._schedule_visible_thumbs()     # „nur online“ → lokal: jetzt Vorschaubild möglich
         for k in keys:
             self._cloud.pop(k, None)
             if not self._is_tree() and k in self._entries:
@@ -1971,7 +2154,8 @@ class FolderView(Gtk.Box):
         path = gf.get_path()
         return bool(path) and places.special_key_for_path(os.path.dirname(path)) == "org"
 
-    def _thumb_for(self, key, gf, info, size):
+    def _thumb_job(self, key, gf, info, size):
+        """(ckey, Auftrag) für das Vorschaubild oder None (gibt keines)."""
         mime = places.content_type(info)
         tp = None
         if info.has_attribute("thumbnail::path"):
@@ -1984,26 +2168,32 @@ class FolderView(Gtk.Box):
         if not tp and mime not in _pixbuf_mimes() and size < 48:
             return None
         mt = mtime_of(info)
-        ckey = (key, size, mt)
-        pb = self._thumbs.cached(ckey)
-        if pb is not None:
-            return pb
-        if ckey in self._thumbs.failed:
-            return None
         failed = info.has_attribute("thumbnail::failed") and info.get_attribute_boolean("thumbnail::failed")
-        self._thumbs.request(ckey, {"size": size, "thumb": tp, "path": path, "mime": mime,
-                                    "uri": key, "mtime": mt, "failed": failed,
-                                    "filesize": info.get_size()})
-        return None
+        return (key, size, mt), {"size": size, "thumb": tp, "path": path, "mime": mime,
+                                 "uri": key, "mtime": mt, "failed": failed,
+                                 "filesize": info.get_size()}
 
-    def _on_thumb_ready(self, ckey, pb):
-        key, size, mt = ckey
-        if size != self._icon_size():
+    def _thumb_for(self, key, gf, info, size):
+        """Vorschaubild aus dem Speicher oder None; angefordert wird es erst, wenn die
+        Zeile in Sichtweite ist (_visible_thumbs)."""
+        job = self._thumb_job(key, gf, info, size)
+        if job is None:
+            return None
+        pb = self._thumbs.cached(job[0])
+        if pb is None and size != self._icon_size():        # Bild beim Ziehen
+            pb = self._thumbs.cached((key, self._icon_size(), mtime_of(info)))
+            pb = _fit(pb, size) if pb is not None else None
+        return pb
+
+    def _on_thumb_ready(self, ckey, _pb, gone):
+        if self._destroyed:
             return False
-        ent = self._entries.get(key)
-        if ent is None or mtime_of(ent[1]) != mt:
-            return False
-        self._set_row_icon(key, self._icon_for(key, ent[0], ent[1]))
+        for key, size, mt in (ckey, *gone):     # verdrängte zeigen wieder das Dateisymbol
+            ent = self._entries.get(key)
+            if size == self._icon_size() and ent is not None and mtime_of(ent[1]) == mt:
+                self._set_row_icon(key, self._icon_for(key, ent[0], ent[1]))
+        if gone:
+            cloudstatus.forget_overlays(gone.values())
         return False
 
     def _set_row_icon(self, key, pb):
@@ -2175,35 +2365,46 @@ class FolderView(Gtk.Box):
         self._remove_rows(to_remove)
         for k in to_insert:
             self._insert_row(k)
-        reselect = [k for k in sel if k in self._index() and (k in to_insert)]
-        if reselect:
-            paths = [self._store_path(k) for k in reselect]
-            for p in paths:
-                if p is not None:
-                    self._view_select_path(p)
+        self._restore_selection({k for k in sel if k in self._index()}, cursor)
         self._update_empty()
         self._schedule_state_changed()
+        self._schedule_visible_thumbs()
+
+    def _restore_selection(self, want, cursor):
+        """Nach dem Entfernen/Einfügen von Zeilen genau want markieren. Verschwindet die
+        Zeile mit dem Cursor, wählt GtkTreeView sonst von sich aus die Nachbarzeile (und
+        nur diese) – Entf träfe dann eine Datei, die niemand markiert hat."""
+        moved = cursor in self._index() and self._cursor_key() != cursor
+        if not moved and set(self._selected_keys()) == want:
+            return
+        adj = self._scroll_adj()
+        pos = adj.get_value()
+        self._select_keys(list(want), cursor if moved else None, scroll=False)
+        if moved:               # Cursor setzen rollt (auch verzögert) zur gewanderten Zeile
+            adj.set_value(pos)
+            GLib.idle_add(lambda: adj.set_value(pos) and False, priority=GLib.PRIORITY_LOW)
+
+    def _select_added(self, keys, before):
+        """Neu Entstandenes (eingefügt, umbenannt …) markieren – aber nur, wenn seit
+        Beginn (before = damals markiert) nichts anderes markiert wurde und gerade
+        nichts umbenannt wird. Gibt True zurück, wenn markiert wurde."""
+        idx = self._index()
+        now = set(self._selected_keys()) - set(keys)
+        if self._renaming or now != {k for k in before if k in idx and k not in keys}:
+            return False
+        self._select_keys(keys, cursor_key=keys[0], scroll=True)
+        return True
 
     def _upsert_files(self, gfiles, then=None, force=False):
         """Neue/geänderte Dateien sofort übernehmen (ohne auf den Monitor zu warten).
-        then(keys) danach – an Netzwerkorten erst, wenn die Antwort da ist. Gibt die
-        Schlüssel zurück, wenn sie sofort feststehen (lokal), sonst []."""
+        then(keys) danach – an Netzwerkorten erst, wenn die Antwort da ist."""
         if self._searching and not force:   # Suchergebnisse: nichts Unpassendes untermischen
-            return []
+            return
         mine = list(gfiles) if force else [
             gf for gf in gfiles if self._gfile is not None and gf.get_parent() is not None
             and gf.get_parent().equal(self._gfile)]
-        keys = []
-
-        def done(updated, _failed):
-            if updated:
-                self._apply_entry_changes(set(), updated)
-            keys.extend(updated)
-            if then is not None and updated:
-                then(list(updated))
         if mine:
-            self._query_infos(mine, done)
-        return keys
+            self._refresh_files(mine, then=then)
 
     def _update_empty(self):
         lab = self.empty_label
@@ -2324,7 +2525,9 @@ class FolderView(Gtk.Box):
         uris = list(uris)
         if not uris:
             return
-        if self._loading:
+        if self._loading and self._is_reload:
+            self._reload_select = uris
+        elif self._loading:
             self._select_after_load = uris
         else:
             self._rebuild(select=uris, cursor=uris[0])
@@ -2553,7 +2756,7 @@ class FolderView(Gtk.Box):
         state = event.state & Gtk.accelerator_get_default_mod_mask()
         if event.button == 1:
             self._drag_button = 1
-            self._press_path = path
+            self._press_key = self._key_at(path)
             if widget is self.tree and path is not None:
                 # Auf dem Namen ziehen = Element ziehen, in den anderen Spalten
                 # Auswahlrahmen (wie Windows)
@@ -2574,7 +2777,7 @@ class FolderView(Gtk.Box):
                 # Windows: Drücken auf ein markiertes Element lässt die Auswahl stehen
                 # (zum Ziehen); erst Loslassen ohne Ziehen wählt nur dieses Element.
                 # GTK würde die Auswahl schon beim Drücken aufheben.
-                self._lpress = (widget, event.x, event.y, path.copy())
+                self._lpress = (widget, event.x, event.y, self._key_at(path))
                 widget.grab_focus()
                 return True
             if path is None:
@@ -2642,9 +2845,12 @@ class FolderView(Gtk.Box):
         self._click_open = None     # gezogen statt geklickt: nicht öffnen
         # Strg+Ziehen eines nicht ausgewählten Elements: GTK wählt erst beim
         # Loslassen aus – Windows nimmt es sofort zur Auswahl dazu
-        p = self._press_path if self._drag_button == 1 else None
-        if p is not None and not self._path_selected(p):
-            self._view_select_path(p)
+        if self._drag_button == 1 and self._press_key:
+            p = self._store_path(self._press_key)
+            if p is None:
+                return          # angefasste Datei ist inzwischen weg: nichts anderes ziehen
+            if not self._path_selected(p):
+                self._view_select_path(p)
         keys = [k for k in self._selected_keys() if k in self._entries]
         if not keys:
             return
@@ -2666,10 +2872,12 @@ class FolderView(Gtk.Box):
                 self._opened_at = event.time or 1
                 GLib.idle_add(lambda k=co[3]: self._activate(k) and False)
         if event.button == 1 and self._lpress is not None:
-            path = self._lpress[3]
+            path = self._store_path(self._lpress[3])
             self._lpress = None
             self.select_none()
-            if self._is_tree():
+            if path is None:
+                pass            # inzwischen verschwunden
+            elif self._is_tree():
                 self.tree.set_cursor(path, None, False)
             else:
                 self.iv.set_cursor(path, None, False)
@@ -3023,13 +3231,18 @@ class FolderView(Gtk.Box):
         else:
             host_mod.launch_file(target, self.get_toplevel())
 
-    def open_selected(self):
-        keys = self._selected_keys()
+    def open_selected(self, keys=None):
+        keys = self._present(keys)
         if not keys:
             return
         if self.in_trash():  # wie Windows: Doppelklick zeigt die Eigenschaften
             self.host.show_properties([self._entries[k][0] for k in keys])
             return
+        if len(keys) > 15 and not fileops.ask_yes_no(     # wie im Katalog
+                self.get_toplevel(), "FileFenster",
+                f"Möchten Sie wirklich {len(keys)} Elemente öffnen?"):
+            return
+        keys = self._present(keys)
         dirs = [k for k in keys if is_dir(self._entries[k][1]) or self._browsable(k)]
         files = [k for k in keys if k not in dirs]
         for k in files:
@@ -3133,46 +3346,40 @@ class FolderView(Gtk.Box):
         self._schedule_visible_thumbs()
 
     def _schedule_visible_thumbs(self):
-        if self._scroll_idle:
-            GLib.source_remove(self._scroll_idle)
-        self._scroll_idle = GLib.timeout_add(120, self._visible_thumbs)
+        if not self._scroll_idle and not self._destroyed:      # auch während des Rollens
+            self._scroll_idle = GLib.timeout_add(120, self._visible_thumbs)
 
     def _visible_thumbs(self):
-        """Vorschaubilder der sichtbaren Elemente zuerst laden."""
+        """Vorschaubilder der sichtbaren Elemente anfordern, dann bis zu zwei Seiten Rand."""
         self._scroll_idle = 0
         size = self._icon_size()
         if size < 32 or self._is_tree() or self.iv.get_model() is None:
+            self._thumbs.want([])
             return False
+        if not self.iv.get_mapped():
+            return False                # anderer Tab: beim Anzeigen („map“)
         vr = self.iv.get_visible_range()
-        if not vr:
+        if vr and len(vr) == 3:
+            vr = vr[1:] if vr[0] else None
+        if not vr or vr[0] is None or vr[1] is None:
+            if self._rows and self._thumb_tries < 20:       # noch nicht ausgelegt
+                self._thumb_tries += 1
+                self._schedule_visible_thumbs()
             return False
-        if len(vr) == 3:
-            ok, start, end = vr
-            if not ok:
-                return False
-        else:
-            start, end = vr
-        if start is None or end is None:
-            return False
-        a, b = start.get_indices()[0], end.get_indices()[0]
-        for i in range(b, a - 1, -1):  # Prioritätsliste wird von hinten abgearbeitet
+        self._thumb_tries = 0
+        a, b = vr[0].get_indices()[0], vr[1].get_indices()[0]
+        n = b - a + 1
+        room = THUMB_BYTES // 2 // (size * size * (8 if self._thumbs.overlay else 4))
+        edge = max(0, min(2 * n, (room - n) // 2))
+        jobs = []
+        for i in (*range(a, b + 1), *range(b + 1, min(b + 1 + edge, len(self.store))),
+                  *range(a - 1, max(-1, a - 1 - edge), -1)):
             key = self._key_at(Gtk.TreePath.new_from_indices([i]))
             ent = self._entries.get(key) if key else None
-            if ent is None or is_dir(ent[1]):
-                continue
-            gf, info = ent
-            mt = mtime_of(info)
-            ckey = (key, size, mt)
-            if self._thumbs.cached(ckey) is not None or ckey in self._thumbs.failed:
-                continue
-            tp = info.get_attribute_byte_string("thumbnail::path") if info.has_attribute("thumbnail::path") else None
-            mime = places.content_type(info)
-            if not tp and (not thumbnailable(mime) or (mime not in _pixbuf_mimes() and size < 48)):
-                continue
-            failed = info.has_attribute("thumbnail::failed") and info.get_attribute_boolean("thumbnail::failed")
-            self._thumbs.request(ckey, {"size": size, "thumb": tp, "path": gf.get_path(), "mime": mime,
-                                        "uri": key, "mtime": mt, "failed": failed,
-                                        "filesize": info.get_size()}, front=True)
+            job = self._thumb_job(key, *ent, size) if ent is not None and not is_dir(ent[1]) else None
+            if job is not None:
+                jobs.append(job)
+        self._thumbs.want(jobs)
         return False
 
     def _on_query_tooltip(self, widget, x, y, keyboard, tooltip):
@@ -3264,10 +3471,10 @@ class FolderView(Gtk.Box):
     # ======================================================================
     # Umbenennen
     # ======================================================================
-    def begin_rename(self):
+    def begin_rename(self, keys=None):
         if self._renaming or self.in_trash() or self.archive_read_only():
             return
-        keys = self._selected_keys()
+        keys = self._present(keys)
         if not keys:
             return
         cur = self._cursor_key()
@@ -3371,7 +3578,10 @@ class FolderView(Gtk.Box):
             return
         gf, info = ent
         parent = self.get_toplevel()
+        was = self._selected_keys()     # Klick auf eine andere Datei beendet das Umbenennen
         old = info.get_display_name() or info.get_name()
+        if text == self._display_name(info):
+            return                      # unverändert (auch mit Leerzeichen am Rand)
         text = text.strip()
         if not self._show_ext and not is_dir(info):
             new = text + fileops.split_ext(old)[1] if text else ""
@@ -3398,25 +3608,46 @@ class FolderView(Gtk.Box):
                         "Möchten Sie sie wirklich ändern?"):
                     return
         target = gf.get_parent().get_child_for_display_name(new) if gf.get_parent() else None
-        if (target is not None and not target.equal(gf) and fileops._exists(target)
-                and not _same_file(target, gf)):    # FAT/NTFS/SMB: nur Gross/klein geändert
+        in_zip, epoch = self.in_archive(), self._epoch
+
+        def work():         # None = Name schon vergeben, False = weiter über die ZIP-Datei
+            if (target is not None and not target.equal(gf) and fileops._exists(target)
+                    and not _same_file(target, gf)):    # FAT/NTFS/SMB: nur Gross/klein geändert
+                return None, None
+            if in_zip:
+                return False, None
+            new_gf = fileops.rename(gf, new, record=False)
+            return new_gf, (None if new_gf.equal(gf)
+                            else undo.Op("rename", [(gf, new_gf)]).remember(True))
+
+        self._off_main(work, lambda res, exc: self._renamed(
+            key, gf, old, new, was, epoch, *(res or (None, None)), exc))
+
+    def _renamed(self, key, gf, old, new, was, epoch, new_gf, op, exc):
+        # nicht inzwischen weggegangen (Suche: nur wenn die Datei zu den Treffern gehört)
+        here = not self._destroyed and (self._epoch == epoch or key in self._entries)
+        parent = self.get_toplevel() if not self._destroyed else None
+        if exc is not None:
+            fileops.show_errors(parent, "Das Element konnte nicht umbenannt werden.", [(old, exc.message)])
+            return
+        if new_gf is None:
             fileops.info_dialog(parent, "Umbenennen",
                                 f"Es ist bereits ein Element mit dem Namen „{new}“ vorhanden.",
                                 "Bitte wählen Sie einen anderen Namen.")
-            GLib.idle_add(self._rename_again, key)
+            if here:
+                GLib.idle_add(self._rename_again, key)
             return
-        if self.in_archive():       # ZIP-Datei neu schreiben (ohne Rückgängig, wie Windows)
-            archive.zip_rename(gf, new, parent=parent, on_done=self._after_zip_edit)
+        if new_gf is False:         # ZIP-Datei neu schreiben (ohne Rückgängig, wie Windows)
+            archive.zip_rename(gf, new, parent=parent, on_done=self._zip_done(was))
             return
-        try:
-            new_gf = fileops.rename(gf, new)
-        except GLib.Error as exc:
-            fileops.show_errors(parent, "Das Element konnte nicht umbenannt werden.", [(old, exc.message)])
+        if op is not None:
+            undo.record(op)
+        if not here:
             return
-        self._apply_entry_changes({key}, {})
+        self._drop_entries({key})
         # force: auch in Suchergebnissen (dort liegen Treffer in Unterordnern)
-        self._upsert_files([new_gf], force=True, then=lambda added: self._select_keys(
-            added, cursor_key=added[0], scroll=True))
+        self._upsert_files([new_gf], force=True, then=lambda added: was == [key]
+                           and self._select_added(added, was))
 
     def _rename_again(self, key):
         if key in self._index():
@@ -3427,15 +3658,23 @@ class FolderView(Gtk.Box):
     # ======================================================================
     # Dateioperationen
     # ======================================================================
-    def cut(self):
+    def _present(self, keys=None):
+        """Schlüssel für einen Befehl: die markierten – oder keys (Kontextmenü: wofür
+        es geöffnet wurde), soweit es sie hier noch gibt."""
+        return [k for k in (self._selected_keys() if keys is None else keys) if k in self._entries]
+
+    def _files(self, keys=None):
+        return [self._entries[k][0] for k in self._present(keys)]
+
+    def cut(self, keys=None):
         if self.in_archive():
             return
-        files = self.get_selected()
+        files = self._files(keys)
         if files:
             fileops.cut_files(files)
 
-    def copy(self):
-        files = self.get_selected()
+    def copy(self, keys=None):
+        files = self._files(keys)
         if files:
             fileops.copy_files(files)
 
@@ -3448,41 +3687,46 @@ class FolderView(Gtk.Box):
             return
         if self.in_archive():       # in die geöffnete ZIP-Datei aufnehmen
             dest, top = self._gfile, self.get_toplevel()
+            done = self._zip_done(self._selected_keys())
 
             def got(uris, cut, trusted):
                 if uris and (trusted or fileops.confirm_foreign(uris, top)):
                     archive.zip_add([Gio.File.new_for_uri(u) for u in uris], dest,
                                     move=cut and trusted, parent=top,
-                                    on_done=self._after_zip_edit, from_clipboard=True)
+                                    on_done=done, from_clipboard=True)
             fileops.clipboard().read_files(got, with_trust=True)
             return
-        fileops.paste_into(self._gfile, parent=self.get_toplevel(), on_done=self._after_paste)
+        before = self._selected_keys()
+        fileops.paste_into(self._gfile, parent=self.get_toplevel(),
+                           on_done=lambda created: self._after_paste(created, before))
 
-    def _after_paste(self, created):
+    def _after_paste(self, created, before=()):
         if not created or self._gfile is None:
             return
 
         def select(keys):
-            self._select_keys(keys, cursor_key=keys[0], scroll=True)
-            self.focus_view()
+            if self._select_added(keys, before):
+                self.focus_view()
         self._upsert_files(created, then=select)
 
     # ---------------------------------------------------------------- Papierkorb
     def in_trash(self):
         return bool(self.uri) and self.uri.startswith("trash:")
 
-    def restore_selected_or_all(self):
-        files = self.get_selected() or [g for g, _i in self._entries.values()]
+    def restore_selected_or_all(self, keys=None):
+        files = self._files(keys)
+        if not files and keys is None:      # aus dem Elementmenü nie alle
+            files = [g for g, _i in self._entries.values()]
         if files:
             fileops.restore(files, parent=self.get_toplevel())
 
     def empty_trash(self):
         fileops.empty_trash(parent=self.get_toplevel(), on_done=self._after_delete)
 
-    def delete(self, permanent=False):
+    def delete(self, permanent=False, keys=None):
         if self.archive_read_only():
             return
-        files = self.get_selected()
+        files = self._files(keys)
         if not files:
             return
         if self.in_archive():       # kein Papierkorb für ZIP-Inhalte – Windows fragt
@@ -3497,53 +3741,63 @@ class FolderView(Gtk.Box):
     def _after_delete(self, deleted):
         keys = {g.get_uri() for g in deleted}
         if keys:
-            self._apply_entry_changes(keys, {})
+            self._drop_entries(keys)
 
     def new_folder(self):
         if self._gfile is None or self._searching or self.archive_read_only():
             return
         if self.in_archive():       # Ordnereintrag in der ZIP-Datei, danach umbenennen
             target = fileops.numbered_child(self._gfile, "Neuer Ordner", is_dir=True)
+            done = self._zip_done(self._selected_keys(), rename=True)
             archive.zip_mkdir(target, parent=self.get_toplevel(),
-                              on_done=lambda created: self._after_zip_edit(created, rename=True))
+                              on_done=done)
             return
-        try:
-            gf = fileops.new_folder(self._gfile)
-        except GLib.Error as exc:
-            fileops.show_errors(self.get_toplevel(), "Der Ordner konnte nicht erstellt werden.",
-                                [(places.display_name(self.uri), exc.message)])
-            return
-        self._select_new(gf)
+        self._create(lambda folder: fileops.new_folder(folder, record=False),
+                     "Der Ordner konnte nicht erstellt werden.")
 
     def new_file(self, template_path=None):
         if self._gfile is None or self._searching or self.in_archive():
             return
-        try:
-            gf = fileops.new_file(self._gfile, template_path)
-        except GLib.Error as exc:
-            fileops.show_errors(self.get_toplevel(), "Die Datei konnte nicht erstellt werden.",
-                                [(places.display_name(self.uri), exc.message)])
+        self._create(lambda folder: fileops.new_file(folder, template_path, record=False),
+                     "Die Datei konnte nicht erstellt werden.")
+
+    def _create(self, create, failed):
+        folder, name, before = self._gfile, places.display_name(self.uri), self._selected_keys()
+        epoch = self._epoch
+
+        def work():
+            return undo.Op("new", [(None, create(folder))]).remember(True)
+
+        def done(op, exc):
+            if exc is not None:
+                fileops.show_errors(self.get_toplevel() if not self._destroyed else None, failed,
+                                    [(name, exc.message)])
+                return
+            undo.record(op)
+            if not self._destroyed and self._epoch == epoch:    # nicht inzwischen weggegangen
+                self._select_new(op.pairs[0][1], before)
+        self._off_main(work, done)
+
+    def _select_new(self, gf, before=None):
+        before = self._selected_keys() if before is None else before
+        self._upsert_files([gf], then=lambda keys: self._select_new_keys(keys, before))
+
+    def _select_new_keys(self, keys, before):
+        if not self._select_added(keys, before):
             return
-        self._select_new(gf)
-
-    def _select_new(self, gf):
-        self._upsert_files([gf], then=self._select_new_keys)
-
-    def _select_new_keys(self, keys):
-        self._select_keys(keys, cursor_key=keys[0], scroll=True)
 
         def go():
-            if keys[0] in self._index():
-                self._select_keys(keys, cursor_key=keys[0], scroll=True)
+            if self._selected_keys() == keys:
                 self.begin_rename()
             return False
         GLib.idle_add(go)
 
-    def copy_path(self):
-        files = self.get_selected()
-        if not files and self._gfile is not None:
+    def copy_path(self, keys=None):
+        files = self._files(keys)
+        if not files and keys is None and self._gfile is not None:
             files = [self._gfile]
-        fileops.copy_paths(files)
+        if files:
+            fileops.copy_paths(files)
 
     def _on_clipboard_changed(self):
         new = frozenset(fileops.cut_uris())
@@ -3566,6 +3820,7 @@ class FolderView(Gtk.Box):
         self._cancel_rename()
         self._cancel_load()
         self._drop_monitor()
+        self._new_epoch()
         if not self._searching:
             self._pre_search_mode = self.view_mode
         self._searching = True
@@ -3576,7 +3831,7 @@ class FolderView(Gtk.Box):
             self._gfile = Gio.File.new_for_uri(root_uri)
         self._error = None
         self._entries = {}
-        self._thumbs.reset()
+        self._thumbs.want([])
         self.view_mode = "details"
         self._apply_mode()
         self._rows, self._skeys, self._index_cache = [], [], None
@@ -3613,6 +3868,7 @@ class FolderView(Gtk.Box):
                             self._view_select_path(p)
         self._update_empty()
         self._schedule_state_changed()
+        self._schedule_visible_thumbs()
 
     def _on_search_done(self, _count, _limited):
         self._loading = False
@@ -3725,7 +3981,7 @@ class FolderView(Gtk.Box):
         return True
 
     def _popup_item_menu(self, event):
-        keys = self._selected_keys()
+        keys = self._present()      # Befehle wirken auf diese, auch wenn sich die Auswahl ändert
         if not keys:
             return
         ents = [self._entries[k] for k in keys]
@@ -3738,10 +3994,10 @@ class FolderView(Gtk.Box):
         m = WinMenu()
         if self.in_trash():
             m.icon_row([
-                ("cut", "Ausschneiden", self._later(self.cut), True),
-                ("delete", "Endgültig löschen", self._later(self.delete), True),
+                ("cut", "Ausschneiden", self._later(self.cut, keys), True),
+                ("delete", "Endgültig löschen", self._later(self.delete, True, keys), True),
             ])
-            m.item("Wiederherstellen", self._later(self.restore_selected_or_all), icon="arrow_undo",
+            m.item("Wiederherstellen", self._later(self.restore_selected_or_all, keys), icon="arrow_undo",
                    bold=True)
             m.item("Eigenschaften", self._later(self.host.show_properties, files), icon="wrench",
                    accel="Alt+Eingabe")
@@ -3750,17 +4006,17 @@ class FolderView(Gtk.Box):
         rw = not self.in_archive()     # geöffnetes Archiv: nicht ausschneiden/komprimieren
         zip_rw = not self.archive_read_only()   # lokale ZIP-Datei: umbenennen/löschen
         m.icon_row([
-            ("cut", "Ausschneiden", self._later(self.cut), rw),
-            ("copy", "Kopieren", self._later(self.copy), True),
-            ("rename", "Umbenennen", self._later(self.begin_rename), zip_rw),
+            ("cut", "Ausschneiden", self._later(self.cut, keys), rw),
+            ("copy", "Kopieren", self._later(self.copy, keys), True),
+            ("rename", "Umbenennen", self._later(self.begin_rename, keys), zip_rw),
             ("share", "Teilen", self._later(self._share_menu, files, ev_copy), all_local_files),
-            ("delete", "Löschen", self._later(self.delete), zip_rw),
+            ("delete", "Löschen", self._later(self.delete, False, keys), zip_rw),
         ])
         is_img = single and not dir0 and diskimage.is_image(gf0.get_basename()) and gf0.get_path()
         if is_img:
             m.item("Bereitstellen", self._later(self.mount_image, gf0), bold=True)
         else:
-            m.item("Öffnen", self._later(self.open_selected), icon="open", accel="Eingabe")
+            m.item("Öffnen", self._later(self.open_selected, keys), icon="open", accel="Eingabe")
         if single and not dir0:
             m.item("Öffnen mit", icon="apps", submenu=self._open_with_menu(gf0, info0))
         if single and not dir0 and gf0.get_path() and archive.is_archive(gf0.get_basename()):
@@ -3781,7 +4037,7 @@ class FolderView(Gtk.Box):
         self._cloud_menu(m, files, single)
         if rw and all(g.get_path() for g in files):
             m.item("In ZIP-Datei komprimieren", self._later(self.compress, files), icon="folder_zip")
-        m.item("Als Pfad kopieren", self._later(self.copy_path), icon="copy_select", accel="Strg+Umschalt+C")
+        m.item("Als Pfad kopieren", self._later(self.copy_path, keys), icon="copy_select", accel="Strg+Umschalt+C")
         m.item("Eigenschaften", self._later(self.host.show_properties, files), icon="wrench", accel="Alt+Eingabe")
         if single and dir0 and gf0.get_path():
             m.separator()
@@ -3795,9 +4051,11 @@ class FolderView(Gtk.Box):
         if not files:
             return
 
+        before = self._selected_keys()
+
         def done(created):
             if created and self._gfile is not None and created[0].get_parent().equal(self._gfile):
-                self._select_new(created[0])     # wie Windows: gleich umbenennen
+                self._select_new(created[0], before)     # wie Windows: gleich umbenennen
         archive.compress(files, parent=self.get_toplevel(), on_done=done)
 
     def in_archive(self):
@@ -3813,7 +4071,10 @@ class FolderView(Gtk.Box):
         self._mount_tried = False
         self.reload()
 
-    def _after_zip_edit(self, created, rename=False):
+    def _zip_done(self, before, rename=False):
+        return lambda created: self._after_zip_edit(created, rename, before)
+
+    def _after_zip_edit(self, created, rename=False, before=()):
         """Nach Einfügen/Umbenennen/Neuer Ordner in der ZIP-Datei die neuen
         Elemente auswählen, sobald die Ansicht neu geladen ist."""
         keys = [g.get_uri() for g in created
@@ -3821,16 +4082,13 @@ class FolderView(Gtk.Box):
                 and g.get_parent().equal(self._gfile)]
         if not keys:
             return
-        if self._loading and getattr(self, "_reload_keep", None):
-            self._reload_keep = (keys, keys[0], self._reload_keep[2])
         tries = [100]
 
         def ready():
             tries[0] -= 1
             if self._loading and tries[0] > 0:
                 return True
-            if not self._loading and keys[0] in self._index():
-                self._select_keys(keys, cursor_key=keys[0], scroll=True)
+            if not self._loading and keys[0] in self._index() and self._select_added(keys, before):
                 self.focus_view()
                 if rename:
                     self.begin_rename()
@@ -3855,7 +4113,10 @@ class FolderView(Gtk.Box):
 
     def _cloud_menu(self, m, files, single):
         paths = [g.get_path() for g in files if g.get_path()]
-        ms = cloudstatus.menu_state(paths) if self._cloud_folder and len(paths) == len(files) else None
+        ms = None
+        if self._cloud_folder and len(paths) == len(files):
+            infos = [self._entries.get(g.get_uri(), (g, None))[1] for g in files]
+            ms = cloudstatus.menu_state(paths, [i is not None and is_dir(i) for i in infos])
         if ms is None:
             return
         all_pinned, any_local = ms
@@ -3878,7 +4139,6 @@ class FolderView(Gtk.Box):
         m.item("Sortieren nach", icon="arrow_sort", submenu=self.build_sort_menu())
         m.item("Gruppieren nach", submenu=self.build_group_menu())
         m.separator()
-        from . import undo
         top = self.get_toplevel()
         if undo.can_undo():
             m.item(undo.undo_label(), self._later(undo.undo, top), icon="arrow_undo", accel="Strg+Z")
@@ -3988,4 +4248,14 @@ class FolderView(Gtk.Box):
         self._stop_search_job()
         self._cancel_load()
         self._drop_monitor()
-        self._thumbs.stop()
+        self._infos.close()
+        if self._scroll_idle:
+            GLib.source_remove(self._scroll_idle)
+            self._scroll_idle = 0
+        # Vorschaubilder sofort freigeben, auch wenn noch etwas auf die Ansicht verweist
+        cloudstatus.forget_overlays(self._thumbs.stop())
+        self._entries, self._rows, self._skeys, self._index_cache = {}, [], [], None
+        self._pending_icons = {}
+        self.tree.set_model(None)
+        self.iv.set_model(None)
+        self.store.clear()

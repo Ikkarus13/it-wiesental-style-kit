@@ -21,7 +21,7 @@ PRESENCE = {
     "busy": ("#c4314b", "Beschäftigt"),
     "dnd": ("#c4314b", "Nicht stören"),
     "away": ("#f8d22a", "Abwesend"),
-    "ooo": ("#b4009e", "Außer Haus"),
+    "ooo": ("#b4009e", "Ausser Haus"),
     "offline": ("#8a8886", "Offline"),
 }
 BADGE_RED = "#c4314b"

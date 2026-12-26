@@ -1,5 +1,12 @@
 # Änderungen
 
+## 0.4.2
+
+- «Altes Menü zurück» und Deinstallieren tauschen nur noch den Startknopf gegen das alte Menü. Applets, die seit der Installation dazugekommen, verschoben oder entfernt worden sind, bleiben so. Vorher wurde die ganze Leiste auf den Stand der Installation zurückgesetzt.
+- Update-Suche: Scheitert sie (z. B. kein Netz), wird nicht mehr alle 2 Minuten neu gesucht, sondern erst nach 6 Stunden.
+- Bricht die Verbindung mitten in der Update-Suche ab, kommt eine Meldung, und «Nach Updates suchen» funktioniert weiter. Vorher reagierte es bis zum Neustart nicht mehr.
+- Waren zwei Menüs in der Leiste (z. B. auf zwei Bildschirmen), holt «Altes Menü zurück» auch dann das ersetzte zurück.
+- Kit-Fassung: Datei .kit-verwaltet schaltet die eigene Update-Suche fest ab (auch ohne verwaltet.json).
 
 ## 0.4.1
 

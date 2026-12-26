@@ -27,7 +27,7 @@ fi
 echo "$V" > VERSION
 git diff --quiet || git commit -qam "Version $V
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>"
 PAKET="$(./tools/paket_bauen.sh | tail -1)"
 INHALT="$(python3 - <<'PY'
 import json

@@ -819,6 +819,7 @@ class NavPane(Gtk.ScrolledWindow):
         self._pump_checks()
 
     def _clear_children(self, it):
+        self._kbd_nav = False       # Zeilen entfernen versetzt den Cursor – das ist kein Blättern
         while True:
             child = self.store.iter_children(it)
             if child is None:

@@ -68,7 +68,7 @@ class App(Gtk.Application):
                                  lambda: self.file_index.refresh() and False)
         # Update-Suche: täglich still im Hintergrund (Punkt am Ein/Aus-Knopf)
         if not os.environ.get("STARTKLAR_NO_UPDATE_CHECK"):
-            GLib.timeout_add_seconds(120, self._auto_check)
+            GLib.timeout_add_seconds(120, lambda: self._auto_check() and False)   # nur einmal
             GLib.timeout_add_seconds(6 * 3600, self._auto_check)
         self._release = None
         self._busy = False
@@ -98,8 +98,8 @@ class App(Gtk.Application):
         def work():
             try:
                 rel, err = updater.check(), None
-            except updater.UpdateError as e:
-                rel, err = None, str(e)
+            except Exception as e:      # sonst bliebe _busy für immer gesetzt
+                rel, err = None, str(e) or type(e).__name__
             GLib.idle_add(done, rel, err)
 
         def done(rel, err):
@@ -137,10 +137,8 @@ class App(Gtk.Application):
             try:
                 updater.install(rel)
                 err = None
-            except updater.UpdateError as e:
-                err = str(e)
-            except OSError as e:
-                err = str(e)
+            except Exception as e:      # sonst bliebe _busy für immer gesetzt
+                err = str(e) or type(e).__name__
             GLib.idle_add(done, err)
 
         def done(err):

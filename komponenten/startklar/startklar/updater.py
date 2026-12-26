@@ -9,6 +9,7 @@ nicht, um fremden Code einzuspielen. Danach führt das entpackte Paket
 Zum Testen: STARTKLAR_UPDATE_API=http://127.0.0.1:PORT (eigener Server).
 """
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -45,7 +46,7 @@ def _kit_datei():
     return os.path.join(base, "style-kit", "verwaltet.json")
 
 
-def kit_info():
+def _kit_info_datei():
     """{"kit": Name, "verwalten": Befehl oder None}, wenn ein Style Kit Startklar verwaltet."""
     try:
         with open(_kit_datei(), encoding="utf-8") as f:
@@ -61,6 +62,24 @@ def kit_info():
     if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) and x for x in cmd)):
         cmd = None
     return {"kit": kit.strip(), "verwalten": cmd}
+
+
+_KIT_MARKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".kit-verwaltet")
+
+
+def kit_info():
+    """Wie _kit_info_datei(); zusätzlich gilt Startklar als verwaltet, wenn die Kit-Fassung
+    die Datei .kit-verwaltet neben updater.py mitbringt (Inhalt: Name des Kits). Die eigene
+    Update-Funktion bleibt dann auch abgeschaltet, wenn verwaltet.json fehlt oder gelöscht wurde."""
+    info = _kit_info_datei()
+    if info:
+        return info
+    try:
+        with open(_KIT_MARKE, encoding="utf-8") as f:
+            name = f.read().strip()[:80]
+    except OSError:
+        return None
+    return {"kit": name or "Style Kit", "verwalten": None}
 
 
 def kit_verwaltet():
@@ -139,6 +158,8 @@ def _get(url, token=None, accept="application/vnd.github+json", limit=1024 * 102
         raise UpdateError(f"GitHub antwortet mit Fehler {e.code}.") from e
     except (urllib.error.URLError, OSError) as e:
         raise UpdateError("Keine Verbindung zu GitHub.") from e
+    except http.client.HTTPException as e:      # Verbindung mitten in der Antwort weg
+        raise UpdateError("Die Verbindung zu GitHub ist abgebrochen.") from e
     if len(data) > limit:
         raise UpdateError("Antwort zu gross.")
     return data

@@ -459,19 +459,23 @@ class ReauthDialog:
 
     def _work(self):
         token, err = self.auth.run()
-        GLib.idle_add(self._done, token, err)
+        failed = None
+        if token and not self.auth.cancelled:
+            try:
+                drive = graph.my_drive(json.loads(token)["access_token"])
+                if drive.get("id") != self.account.drive_id:
+                    failed = "Sie haben sich mit einem anderen Konto angemeldet."
+            except (graph.GraphError, ValueError, KeyError) as e:
+                failed = str(e)
+        GLib.idle_add(self._done, token, err, failed)
 
-    def _done(self, token, err):
+    def _done(self, token, err, failed):
         if self.auth.cancelled:
             return False
         self.dlg.destroy()
         if token:
-            try:
-                drive = graph.my_drive(json.loads(token)["access_token"])
-                if drive.get("id") != self.account.drive_id:
-                    raise graph.GraphError("Sie haben sich mit einem anderen Konto angemeldet.")
-            except (graph.GraphError, ValueError, KeyError) as e:
-                self.app.error_dialog("Anmeldung fehlgeschlagen", str(e))
+            if failed:
+                self.app.error_dialog("Anmeldung fehlgeschlagen", failed)
                 return False
             if self.app_reg:
                 rclone.set_app(self.account.id, *self.app_reg)

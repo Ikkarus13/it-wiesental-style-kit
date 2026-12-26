@@ -8,7 +8,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
-from . import APP_ID, APP_NAME, VERSION, devtools, places, theme  # noqa: E402
+from . import APP_ID, APP_NAME, VERSION, devtools, mounts, places, theme  # noqa: E402
 
 
 class FileFensterApp(Gtk.Application):
@@ -60,14 +60,18 @@ class FileFensterApp(Gtk.Application):
     def do_open(self, files, n_files, hint):
         # Ordner → neues Fenster; Dateien → übergeordneter Ordner mit der Datei
         # ausgewählt (wie "explorer /select,…"), je Ordner nur ein Fenster
-        reveal = {}
+        reveal, later = {}, {}
         for f in files:
-            if places.is_remote(f.get_uri()):
-                # Netzwerkort: nicht im Hauptthread abfragen (ein hängender Server
+            if places.is_remote(f.get_uri()) or mounts.slow(f.get_path()):
+                # Netzwerkort/OneDrive: nicht im Hauptthread abfragen (ein hängender Server
                 # würde alle Fenster einfrieren) – das Fenster kommt mit der Antwort
                 self.hold()
+                parent = f.get_parent()
+                group = later.setdefault(parent.get_uri() if parent is not None else None,
+                                         {"open": 0, "uris": []})
+                group["open"] += 1
                 f.query_info_async("standard::type", Gio.FileQueryInfoFlags.NONE,
-                                   GLib.PRIORITY_DEFAULT, None, self._open_remote_done, None)
+                                   GLib.PRIORITY_DEFAULT, None, self._open_remote_done, group)
                 continue
             try:
                 info = f.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None)
@@ -88,7 +92,8 @@ class FileFensterApp(Gtk.Application):
         if fv is not None and hasattr(fv, "reveal"):
             fv.reveal(uris)
 
-    def _open_remote_done(self, f, res, _data):
+    def _open_remote_done(self, f, res, group):
+        """group: die Dateien desselben Ordners – ein Fenster, sobald alle abgeklärt sind."""
         try:
             try:
                 info = f.query_info_finish(res)
@@ -99,7 +104,10 @@ class FileFensterApp(Gtk.Application):
             if is_dir or parent is None:
                 self._new_window(f.get_uri())
             else:
-                self._reveal_in_new_window(parent.get_uri(), [f.get_uri()])
+                group["uris"].append(f.get_uri())
+            group["open"] -= 1
+            if not group["open"] and group["uris"]:
+                self._reveal_in_new_window(parent.get_uri(), group["uris"])
         finally:
             self.release()
 

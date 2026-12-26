@@ -829,6 +829,8 @@ class ExplorerWindow(Gtk.ApplicationWindow):
             return
         for t in self.tabs:
             t._bg_opened = False
+        if tab is not self.current and self.navrow is not None:
+            self.navrow.stop_editing()      # auch wenn beide Tabs am selben Ort sind
         self.current = tab
         self.content_stack.set_visible_child(tab.stack)
         if self.navrow is not None:
@@ -1597,6 +1599,10 @@ class ExplorerWindow(Gtk.ApplicationWindow):
         w = self.get_focus()
         return isinstance(w, Gtk.Editable) or isinstance(w, Gtk.Entry)
 
+    def _focus_in_navpane(self):
+        w = self.get_focus()
+        return w is not None and self.navpane is not None and w.is_ancestor(self.navpane)
+
     def _on_key(self, _w, ev):
         state = ev.state & Gtk.accelerator_get_default_mod_mask()
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
@@ -1693,6 +1699,13 @@ class ExplorerWindow(Gtk.ApplicationWindow):
             self._fv_call("copy")
             self.update_state()
             return True
+        # Fokus im Navigationsbereich: hervorgehoben ist dort ein Ordner – Entf, F2 und
+        # Strg+X dürfen nicht das (oft automatisch) im Inhalt Markierte treffen
+        if self._focus_in_navpane():
+            if name in ("delete", "f2") or (ctrl and name == "x"):
+                return True
+            if ctrl and name == "a":
+                self.focus_view()
         if ctrl and name == "x":
             fv_do("cut")
             self.update_state()

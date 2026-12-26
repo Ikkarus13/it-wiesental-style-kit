@@ -1,5 +1,5 @@
 #!/bin/bash
-# Entfernt Startklar wieder: Leiste wie vor der Installation, Programm, Befehl,
+# Entfernt Startklar wieder: altes Menü zurück in die Leiste, Programm, Befehl,
 # D-Bus-Dienst, Autostart und Applet. Einstellungen (~/.config/startklar)
 # bleiben, ausser mit --alles.
 set -euo pipefail

@@ -34,7 +34,9 @@ DISPLAY=:99 STARTKLAR_CONFIG_DIR=/tmp/sk-test STARTKLAR_DRY_RUN=1 dev/harness.py
 
 Die möglichen Schritte von [`dev/harness.py`](../dev/harness.py) stehen im Kopf der
 Datei. Die Update-Suche lässt sich mit [`dev/test_update.py`](../dev/test_update.py)
-gegen einen lokalen Test-Server prüfen (braucht den Signaturschlüssel).
+gegen einen lokalen Test-Server prüfen (braucht den Signaturschlüssel). Ohne Schlüssel laufen
+[`dev/test_updatesuche.py`](../dev/test_updatesuche.py) (Abbrüche, Zeitgeber, Kit-Marke; braucht
+einen Testbildschirm) und [`dev/test_leiste.py`](../dev/test_leiste.py) (altes Menü zurück).
 
 Umgebungsvariablen für Tests:
 
@@ -58,7 +60,9 @@ am Ein/Aus-Knopf entfallen. Die manuelle Suche (Applet, Menü) zeigt eine Meldun
 Knopf «<Kit> öffnen» (Aktion `app.open-kit`, startet `verwalten` ohne Shell), die
 Einstellungen zeigen statt Schalter und «Jetzt suchen» denselben Hinweis. Fehlt die
 Datei, ist sie kaputt oder fehlt die Kennung, gilt der eigene Updater. Die Datei wird
-bei jedem Aufruf neu gelesen. Test: Abschnitt 4 in `dev/test_update.py`.
+bei jedem Aufruf neu gelesen. Liegt `.kit-verwaltet` (Inhalt: Name des Kits) neben
+`startklar/updater.py`, gilt Startklar auch ohne `verwaltet.json` als verwaltet.
+Tests: Abschnitt 4 in `dev/test_update.py`, `dev/test_updatesuche.py`.
 
 ## Release
 

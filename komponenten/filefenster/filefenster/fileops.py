@@ -14,6 +14,7 @@ Alle Rückmeldungen (on_done …) kommen im GTK-Hauptthread an.
 """
 import errno
 import os
+import secrets
 import threading
 
 from gi.repository import Gdk, Gio, GLib, Gtk
@@ -468,7 +469,7 @@ def confirm_permanent_delete(parent, gfiles, reason=None):
 # Hintergrund-Vorgänge (laufen im Thread; progress.py liest den Stand ab)
 # ---------------------------------------------------------------------------
 SCAN_ATTRS = ("standard::name,standard::display-name,standard::type,standard::size,"
-              "time::modified")
+              "time::modified,time::modified-usec,id::file")
 MOVE_FLAGS = Gio.FileCopyFlags.NOFOLLOW_SYMLINKS | Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE
 OVERWRITE = Gio.FileCopyFlags.OVERWRITE
 
@@ -483,6 +484,100 @@ def _io(exc, code):
 
 def _cancelled(exc):
     return _io(exc, Gio.IOErrorEnum.CANCELLED)
+
+
+_SAME = "Quelle und Ziel sind dieselbe Datei."
+
+
+def _same_id(a, b):
+    """Gehören zwei FileInfos zur selben Datei? (nur lokal bekannt, sonst False)"""
+    ia, ib = a.get_attribute_string("id::file"), b.get_attribute_string("id::file")
+    return bool(ia) and ia == ib
+
+
+def _leads_to(src, dst, dinfo):
+    """Zeigt der Symlink src – auch über weitere Symlinks – auf dst (dinfo)?
+    Ersetzte er dann sein eigenes Ziel, wäre dessen Inhalt weg."""
+    try:        # aufgelöst vom System: stimmt auch bei Bind-Mounts und „..“
+        if _same_id(src.query_info("id::file", Gio.FileQueryInfoFlags.NONE, None), dinfo):
+            return True
+    except GLib.Error:
+        pass                    # defekter Link
+    is_link = dinfo.get_file_type() == Gio.FileType.SYMBOLIC_LINK
+    hop = src
+    for _i in range(40):        # wie das System: danach gilt es als Schleife
+        try:
+            target = hop.query_info("standard::symlink-target", NOFOLLOW,
+                                    None).get_attribute_byte_string("standard::symlink-target")
+        except GLib.Error:
+            return False
+        folder = hop.get_parent()
+        if not target or folder is None:
+            return False
+        if folder.is_native():
+            folder = Gio.File.new_for_path(os.path.realpath(folder.get_path()))
+        hop = folder.resolve_relative_path(target)
+        if hop.equal(dst) or (is_link and hop.has_prefix(dst)):
+            return True
+        try:
+            if _same_id(hop.query_info("id::file", NOFOLLOW, None), dinfo):
+                return True
+        except GLib.Error:
+            pass
+    return False
+
+
+def _unchanged(src, info):
+    """Ist die Datei noch so, wie sie beim Lesen (info) war?"""
+    now = src.query_info(SCAN_ATTRS, NOFOLLOW, None)
+    if (now.get_size(), now.get_attribute_uint64("time::modified")) != \
+            (info.get_size(), info.get_attribute_uint64("time::modified")):
+        return False
+    if not info.has_attribute("time::modified-usec"):
+        return True
+    # rclone (OneDrive) kürzt die Zeit nach dem Hochladen auf Milli- oder ganze Sekunden
+    was = info.get_attribute_uint32("time::modified-usec")
+    return now.get_attribute_uint32("time::modified-usec") in (was, was // 1000 * 1000, 0)
+
+
+_CHANGED = "Die Datei wurde inzwischen geändert und bleibt darum am alten Ort."
+
+
+def part_name(name):
+    """Name einer versteckten Hilfsdatei „.Name.xxxxxxxx.part“. Gekürzt auf höchstens
+    135 Bytes (Grenze: 255, in verschlüsselten Ordnern 143), nie mitten im Zeichen –
+    NTFS, FAT und Netzlaufwerke nehmen nur gültiges UTF-8."""
+    stem = os.fsencode(name)[:120].decode("utf-8", "ignore")
+    return f".{stem}.{secrets.token_hex(4)}.part"
+
+
+def _part_child(folder, name):
+    """Freie Hilfsdatei in folder (nicht angelegt)."""
+    return folder.get_child(part_name(name))
+
+
+def _readable(gfile, info):
+    if info.get_file_type() != Gio.FileType.REGULAR:
+        return False            # eine FIFO zu öffnen, wartete ewig
+    try:
+        gfile.read(None).close(None)
+        return True
+    except GLib.Error:
+        return False
+
+
+def _is_empty(gfile):
+    try:
+        return gfile.query_info(SCAN_ATTRS, NOFOLLOW, None).get_size() == 0
+    except GLib.Error:
+        return False
+
+
+def _drop_part(tmp):
+    try:
+        tmp.delete(None)
+    except GLib.Error:
+        pass
 
 
 def _list_children(gfile, cancellable):
@@ -614,10 +709,11 @@ class _Job(threading.Thread):
     def is_cancelled(self):
         return self.cancellable.is_cancelled()
 
-    def answer(self, choice, for_all=False):
-        """Antwort auf die offene Rückfrage: "replace", "skip" oder "keep"."""
+    def answer(self, choice, for_all=False, to=None):
+        """Antwort auf die offene Rückfrage: "replace", "skip" oder "keep".
+        to: die angezeigte Rückfrage – ist inzwischen eine andere offen, zählt der Klick nicht."""
         req = self.conflict
-        if req is not None:
+        if req is not None and not req["event"].is_set() and to in (None, req):
             req["answer"], req["all"] = choice, for_all
             req["event"].set()
 
@@ -636,14 +732,18 @@ class _Job(threading.Thread):
     def _flush(self):
         """Wie Windows bei USB-Sticks („Schnelles Entfernen“): erst fertig melden,
         wenn die Daten wirklich auf dem Datenträger sind – sonst fehlen sie, wenn
-        der Stick gleich danach gezogen wird."""
+        der Stick gleich danach gezogen wird. → False, wenn das misslang."""
         if not self.flush_dir:
-            return
+            return True
         self.current = "Daten werden auf den Datenträger geschrieben …"
         try:
             _sync_dir(self.flush_dir)
+            return True
         except Exception as exc:
-            print("[filefenster] Schreiben auf den Datenträger:", exc)
+            msg = getattr(exc, "strerror", None) or str(exc)
+            self.errors.append((self.flush_dir, "Die Daten konnten nicht vollständig auf den "
+                                f"Datenträger geschrieben werden: {msg}"))
+            return False
 
     def _checkpoint(self):
         if not self._go.is_set():
@@ -709,6 +809,9 @@ class TransferJob(_Job):
         self.pairs = []          # (Quelle, neues Ziel) – für Rückgängig
         self._all_choice = None
         self._skipped = 0        # beim Zusammenführen übersprungene Elemente
+        self._written = 0        # angelegte/ersetzte Elemente
+        self.fixed = False       # etwas davon lässt sich nicht rückgängig machen
+        self._leave = []         # (Quelle, FileInfo): erst löschen, wenn der Stick alles hat
 
     def _call_done(self):
         if self.on_done:
@@ -738,13 +841,42 @@ class TransferJob(_Job):
             if not _cancelled(exc):
                 self._err(self.dest, exc)
         finally:
-            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
+            # USB-Stick: erst fertig, wenn alles auf dem Stick ist
+            if self._flush():
+                self._remove_sources()
+            elif self._leave:        # Quellen bleiben – also nichts zurückzuverschieben
+                self.pairs, self.fixed = [], True
             self.phase = "done"
             GLib.idle_add(self._finish)
+
+    def _remove_source(self, src, info):
+        """Verschieben über Dateisystemgrenzen: Quelle nach vollständiger Kopie löschen –
+        bei einem Wechseldatenträger als Ziel erst, wenn die Daten dort angekommen sind."""
+        if self.flush_dir:
+            self._leave.append((src, info))
+        else:
+            if not _is_dir(info) and not _in_trash(src) and not _unchanged(src, info):
+                raise _io_error(Gio.IOErrorEnum.FAILED, _CHANGED)
+            src.delete(self.cancellable)
+
+    def _remove_sources(self):
+        """Zurückgestellte Quellen löschen (Inhalt vor Ordner)."""
+        for src, info in self._leave:
+            try:
+                if not _is_dir(info) and not _in_trash(src) and not _unchanged(src, info):
+                    self.errors.append((_display(src), _CHANGED))
+                    continue
+                src.delete(None)
+            except GLib.Error as exc:
+                if not (_is_dir(info) and _io(exc, Gio.IOErrorEnum.NOT_EMPTY)):
+                    self._err(src, exc)
 
     def _scan(self):
         plan = []
         dest_fs = _fs_id(self.dest) if self.move and self.dest is not None else None
+        if any(s.get_uri().startswith("archive:") for s in self.sources):
+            from . import archive
+            archive.ensure_mounted(self.sources, self.cancellable)
         for i, src in enumerate(self.sources):
             target = self.targets[i] if self.targets else None
             self.cancellable.set_error_if_cancelled()
@@ -800,12 +932,18 @@ class TransferJob(_Job):
 
     def _transfer_top(self, src, info, dst, mode):
         errors_before, skipped_before = len(self.errors), self._skipped
-        self._transfer(src, info, dst, mode)
+        written_before, undoable = self._written, False
+        try:
+            self._transfer(src, info, dst, mode)
+            undoable = mode == "new"
+        finally:       # ersetzt, zusammengeführt oder mittendrin abgebrochen
+            if self._written > written_before and not undoable:
+                self.fixed = True
         # Papierkorb-Eintrag nur als Ganzes entfernbar – also nur, wenn wirklich
         # alles herausgeholt wurde (Übersprungenes bleibt im Papierkorb)
         if self.move and _in_trash(src) and len(self.errors) == errors_before \
                 and self._skipped == skipped_before and _exists(src):
-            src.delete(self.cancellable)
+            self._remove_source(src, info)
         self.created.append(dst)
         if mode == "new":
             self.pairs.append((src, dst))
@@ -815,10 +953,16 @@ class TransferJob(_Job):
         try:
             dinfo = dst.query_info(SCAN_ATTRS, NOFOLLOW, self.cancellable)
         except GLib.Error as exc:
-            if _cancelled(exc):
-                raise
+            if not _io(exc, Gio.IOErrorEnum.NOT_FOUND):
+                raise       # z. B. Netz weg: nicht als „gibt es nicht“ behandeln
             return dst, "new"
         if src.equal(dst):
+            return dst, "skip"
+        if _same_id(sinfo, dinfo):      # derselbe Ort über einen anderen Pfad (Bind-Mount, Link)
+            self.errors.append((_display(src), _SAME))
+            return dst, "skip"
+        if sinfo.get_file_type() == Gio.FileType.SYMBOLIC_LINK and _leads_to(src, dst, dinfo):
+            self.errors.append((_display(src), _SAME))
             return dst, "skip"
         if _is_dir(sinfo) and _is_dir(dinfo):
             return dst, "merge"
@@ -831,7 +975,7 @@ class TransferJob(_Job):
         if choice == "replace" and can_replace:
             return dst, "replace"
         if choice == "keep":
-            return numbered_child(dst.get_parent(), sinfo.get_name(), _is_dir(sinfo)), "new"
+            return numbered_child(dst.get_parent(), dst.get_basename(), _is_dir(sinfo)), "new"
         return dst, "skip"
 
     def _count(self, info):
@@ -845,6 +989,7 @@ class TransferJob(_Job):
             flags = MOVE_FLAGS | (OVERWRITE if mode == "replace" else Gio.FileCopyFlags.NONE)
             try:
                 src.move(dst, flags, self.cancellable, None, None)
+                self._written += 1
                 self._count(info)
                 return
             except GLib.Error as exc:
@@ -856,12 +1001,16 @@ class TransferJob(_Job):
                         or (_in_trash(src) and _io(exc, Gio.IOErrorEnum.PERMISSION_DENIED))):
                     raise
         if not _is_dir(info):
+            remove = self.move and not _in_trash(src)
+            if remove:      # Stand unmittelbar vor dem Lesen; info kann Minuten alt sein
+                stamp = src.query_info(SCAN_ATTRS, NOFOLLOW, self.cancellable)
             self._copy_file(src, info, dst, mode == "replace")
-            if self.move and not _in_trash(src):
-                src.delete(self.cancellable)  # erst nach vollständiger Kopie
+            if remove:
+                self._remove_source(src, stamp)  # erst nach vollständiger Kopie
             return
         if mode == "new":
             dst.make_directory(self.cancellable)
+            self._written += 1
         self.done_items += 1
         for ci in _list_children(src, self.cancellable):
             child = src
@@ -887,32 +1036,99 @@ class TransferJob(_Job):
                     raise
         if self.move and not _in_trash(src):
             try:  # nur möglich, wenn alles verschoben wurde
-                src.delete(self.cancellable)
+                self._remove_source(src, info)
             except GLib.Error as exc:
                 if _cancelled(exc):
                     raise
+
+    def _replace_file(self, src, dst, progress_cb):
+        """Vorhandene Datei ersetzen: erst vollständig daneben kopieren, dann
+        austauschen. GIO (OVERWRITE) setzte auch eine nur halb geschriebene Kopie
+        an die Stelle des Ziels (Platte voll, Lesefehler) – der alte Inhalt wäre weg."""
+        folder = dst.get_parent()
+        tmp = _part_child(folder, dst.get_basename())
+        try:
+            src.copy(tmp, COPY_FLAGS, self.cancellable, progress_cb)
+            # Taucht die Hilfsdatei auch neben der Quelle auf, sind beide Ordner derselbe
+            # (z. B. smb://nas und smb://192.168.1.5) – Verschieben löschte sonst die Datei
+            sdir = src.get_parent()
+            if sdir is not None and src.get_basename().casefold() == dst.get_basename().casefold() \
+                    and not sdir.equal(folder) and _exists(sdir.get_child(tmp.get_basename())):
+                raise _io_error(Gio.IOErrorEnum.FAILED, _SAME)
+            self.cancellable.set_error_if_cancelled()
+        except BaseException as exc:
+            if not _io(exc, Gio.IOErrorEnum.EXISTS):     # sonst stammt sie nicht von uns
+                _drop_part(tmp)
+            raise
+        try:
+            tmp.move(dst, MOVE_FLAGS | OVERWRITE, None, None, None)
+        except GLib.Error as exc:
+            if not _exists(dst):
+                # Der Server hat das Ziel schon entfernt: die Kopie ist dann das Einzige,
+                # was dort noch liegt – behalten und sagen, wo sie ist
+                raise _io_error(Gio.IOErrorEnum.FAILED,
+                                f"{exc.message} – die neue Datei liegt als "
+                                f"„{tmp.get_basename()}“ im Zielordner.")
+            if not _io(exc, Gio.IOErrorEnum.NOT_SUPPORTED):
+                _drop_part(tmp)
+                raise
+            # Verschieben geht dort nicht (z. B. Handy über MTP)
+            if not self._swap_by_name(tmp, dst):
+                _drop_part(tmp)
+                src.copy(dst, COPY_FLAGS | OVERWRITE, self.cancellable, progress_cb)
+
+    def _swap_by_name(self, tmp, dst):
+        """Austauschen nur durch Umbenennen: das alte Ziel erst entfernen, wenn die
+        Hilfsdatei vollständig ist und sich dort nachweislich umbenennen lässt.
+        → False: geht nicht, das Ziel ist unberührt."""
+        name = dst.get_basename()
+        try:
+            name.encode("utf-8")
+            probe = tmp.set_display_name(part_name(name), None)
+        except (GLib.Error, UnicodeError):
+            return False
+        try:
+            dst.delete(None)
+        except GLib.Error:
+            _drop_part(probe)
+            return False
+        try:
+            probe.set_display_name(name, None)
+        except GLib.Error as exc:
+            raise _io_error(Gio.IOErrorEnum.FAILED,
+                            f"{exc.message} – die neue Datei liegt als "
+                            f"„{probe.get_basename()}“ im Zielordner.")
+        return True
 
     def _copy_file(self, src, info, dst, overwrite):
         self.current = info.get_display_name()
         base = self.done_bytes
         go = self._go
+        begun = False           # GIO hat das Ziel angelegt und schreibt
 
         def progress_cb(current, _total, *_a):
+            nonlocal begun
+            begun = True
             self.done_bytes = base + current
             if not go.is_set():
                 go.wait()  # Anhalten mitten in einer grossen Datei
-        flags = COPY_FLAGS | (OVERWRITE if overwrite else Gio.FileCopyFlags.NONE)
         try:
-            src.copy(dst, flags, self.cancellable, progress_cb)
+            if overwrite:
+                self._replace_file(src, dst, progress_cb)
+            else:
+                src.copy(dst, COPY_FLAGS, self.cancellable, progress_cb)
         except GLib.Error as exc:
-            # Angefangene Kopie nicht liegen lassen. Ohne OVERWRITE legt GIO
-            # das Ziel exklusiv an – ausser bei EXISTS stammt es also von uns.
-            if not overwrite and not _io(exc, Gio.IOErrorEnum.EXISTS):
+            # Angefangene Kopie nicht liegen lassen. Ohne OVERWRITE legt GIO das Ziel
+            # exklusiv an, aber erst, wenn die Quelle offen ist: liess sie sich gar nicht
+            # lesen, gehört eine Datei am Ziel einem anderen Programm.
+            if not overwrite and not _io(exc, Gio.IOErrorEnum.EXISTS) \
+                    and (begun or (_is_empty(dst) if _cancelled(exc) else _readable(src, info))):
                 try:
                     dst.delete(None)
                 except GLib.Error:
                     pass
             raise
+        self._written += 1
         self.done_bytes = base + info.get_size()
         self.done_items += 1
 
@@ -1025,7 +1241,9 @@ def _sync_dir(path):
     import ctypes
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        ctypes.CDLL(None, use_errno=True).syncfs(fd)
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
     finally:
         os.close(fd)
     # NTFS über FUSE (ntfs-3g) landet nach syncfs erst im Puffer des Geräts –
@@ -1079,9 +1297,8 @@ def paste_into(dest_dir, parent=None, on_done=None, on_progress=None):
 def transfer(sources, dest_dir, move=False, parent=None, on_done=None,
              on_progress=None, from_clipboard=False, targets=None, record=True, kind=None):
     def done(created, errors):
-        if record and job.pairs:
-            from . import undo
-            undo.record(undo.Op("move" if move else "copy", job.pairs))
+        if record:
+            _record(job, "move" if move else "copy", job.pairs)
         if move and from_clipboard and not errors and not job.is_cancelled():
             clipboard().clear_if_cut()
         if errors:
@@ -1092,6 +1309,16 @@ def transfer(sources, dest_dir, move=False, parent=None, on_done=None,
             on_done(created)
     job = TransferJob(sources, dest_dir, move, done, targets=targets, kind=kind)
     return _start(job, parent)
+
+
+def _record(job, kind, pairs):
+    """Vorgang für Rückgängig merken. Ersetztes/Zusammengeführtes lässt sich nicht
+    zurücknehmen – das wird mitgemerkt, sonst träfe Strg+Z den Vorgang davor."""
+    from . import undo
+    if job.fixed:
+        undo.record(undo.Op("fixed", [], label=undo.LABELS[kind]))
+    if pairs:
+        undo.record(undo.Op(kind, pairs))
 
 
 def delete(gfiles, parent=None, permanent=False, on_done=None, record=True):
@@ -1210,13 +1437,13 @@ def restore(items, parent=None, on_done=None, record=True):
         return None
 
     def done(created):
-        if record and created:
-            from . import undo
-            undo.record(undo.Op("restore", [(c, None) for c in created]))
+        if record:       # nur neu Entstandenes: Zusammengeführtes enthält auch Vorhandenes
+            _record(job, "restore", [(b, None) for _a, b in job.pairs])
         if on_done:
             on_done(created)
-    return transfer(sources, None, move=True, parent=parent, on_done=done,
-                    targets=targets, record=False, kind="restore")
+    job = transfer(sources, None, move=True, parent=parent, on_done=done,
+                   targets=targets, record=False, kind="restore")
+    return job
 
 
 def empty_trash(parent=None, on_done=None):
@@ -1238,29 +1465,37 @@ def running_jobs():
     return list(_running)
 
 
-def new_folder(dir_gfile, name="Neuer Ordner"):
-    """Legt den Ordner an und gibt das Gio.File zurück (wirft GLib.Error)."""
-    target = numbered_child(dir_gfile, name, is_dir=True)
-    target.make_directory(None)
-    from . import undo
-    undo.record(undo.Op("new", [(None, target)]))
+def _create_numbered(dir_gfile, name, create, record, is_dir=False):
+    """create(Ziel) unter dem nächsten freien Namen; hat ihn inzwischen jemand anders
+    belegt (zweimal rasch „Neuer Ordner“ auf einem langsamen Laufwerk), weiterzählen."""
+    for attempt in range(5):
+        target = numbered_child(dir_gfile, name, is_dir)
+        try:
+            create(target)
+            break
+        except GLib.Error as exc:
+            if attempt == 4 or not _io(exc, Gio.IOErrorEnum.EXISTS):
+                raise
+    if record:
+        from . import undo
+        undo.record(undo.Op("new", [(None, target)]))
     return target
 
 
-def new_file(dir_gfile, template_path=None):
+def new_folder(dir_gfile, name="Neuer Ordner", record=True):
+    """Legt den Ordner an und gibt das Gio.File zurück (wirft GLib.Error).
+    Im Hilfsthread record=False: Rückgängig zeichnet dann der Aufrufer auf."""
+    return _create_numbered(dir_gfile, name, lambda t: t.make_directory(None), record, is_dir=True)
+
+
+def new_file(dir_gfile, template_path=None, record=True):
     """Neue Datei: leeres "Neues Textdokument.txt" oder Kopie einer Vorlage."""
     if template_path:
-        name = os.path.basename(template_path)
-        target = numbered_child(dir_gfile, name)
-        Gio.File.new_for_path(template_path).copy(
-            target, Gio.FileCopyFlags.NONE, None, None, None)
-    else:
-        target = numbered_child(dir_gfile, "Neues Textdokument.txt")
-        stream = target.create(Gio.FileCreateFlags.NONE, None)
-        stream.close(None)
-    from . import undo
-    undo.record(undo.Op("new", [(None, target)]))
-    return target
+        return _create_numbered(dir_gfile, os.path.basename(template_path),
+                                lambda t: Gio.File.new_for_path(template_path).copy(
+                                    t, Gio.FileCopyFlags.NONE, None, None, None), record)
+    return _create_numbered(dir_gfile, "Neues Textdokument.txt",
+                            lambda t: t.create(Gio.FileCreateFlags.NONE, None).close(None), record)
 
 
 def make_links(sources, dest_dir, parent=None):
@@ -1293,9 +1528,39 @@ def make_links(sources, dest_dir, parent=None):
     return created
 
 
+def _rename_case(gfile, new_name):
+    """Nur Gross/klein ändern: auf FAT/NTFS/SMB „gibt“ es den neuen Namen schon (es ist
+    dieselbe Datei) – darum über einen Zwischennamen. None, wenn es das nicht ist."""
+    old, parent = gfile.get_basename(), gfile.get_parent()
+    if parent is None or old == new_name or old.casefold() != new_name.casefold():
+        return None
+    try:
+        target = parent.get_child_for_display_name(new_name)
+        if not _same_id(gfile.query_info("id::file", NOFOLLOW, None),
+                        target.query_info("id::file", NOFOLLOW, None)):
+            return None
+    except GLib.Error:
+        return None
+    tmp = gfile.set_display_name(_part_child(parent, old).get_basename(), None)
+    try:
+        return tmp.set_display_name(new_name, None)
+    except GLib.Error:
+        try:
+            tmp.set_display_name(old, None)  # zurück (z. B. fester Link: Name wirklich belegt)
+        except GLib.Error as exc:
+            raise _io_error(Gio.IOErrorEnum.FAILED, f"{exc.message} – die Datei heisst jetzt "
+                            f"„{tmp.get_basename()}“.")
+        return None
+
+
 def rename(gfile, new_name, record=True):
     """Umbenennen; gibt das neue Gio.File zurück (wirft GLib.Error)."""
-    new = gfile.set_display_name(new_name, None)
+    try:
+        new = gfile.set_display_name(new_name, None)
+    except GLib.Error as exc:
+        new = _rename_case(gfile, new_name) if _io(exc, Gio.IOErrorEnum.EXISTS) else None
+        if new is None:
+            raise
     if record and not new.equal(gfile):
         from . import undo
         undo.record(undo.Op("rename", [(gfile, new)]))

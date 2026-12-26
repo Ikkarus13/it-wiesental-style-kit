@@ -4,12 +4,14 @@ Neue Version = neues Release mit Tag "vX.Y.Z". Ein Git-Checkout wird per "git pu
 eine entpackte Installation durch Ueberschreiben der Dateien. Danach startet install.sh den
 Helfer neu. Privates Repo: Token aus der Konfiguration ("update_token") oder von `gh auth token`.
 """
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -103,16 +105,31 @@ def token(cfg_token=None):
         return None
 
 
+class _Umleitung(urllib.request.HTTPRedirectHandler):
+    """GitHub leitet Downloads auf einen anderen Server um: das Token geht dorthin nicht mit."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        neu = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if neu is not None:
+            alt_u, neu_u = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(neu.full_url)
+            if (alt_u.scheme, alt_u.netloc) != (neu_u.scheme, neu_u.netloc):
+                neu.remove_header("Authorization")
+        return neu
+
+
+_OPENER = urllib.request.build_opener(_Umleitung)
+
+
 def _get(url, tok=None, accept="application/vnd.github+json"):
     req = urllib.request.Request(url, headers={"Accept": accept,
                                                "User-Agent": "PWA-Tray/" + VERSION})
     if tok:
         req.add_header("Authorization", "Bearer " + tok)
-    return urllib.request.urlopen(req, timeout=15)
+    return _OPENER.open(req, timeout=15)
 
 
 def check(repo=REPO, tok=None):
-    """Neueres Release als dict (version, notes, url, tarball) oder None. Wirft bei Netzfehlern.
+    """Neueres Release als dict (version, notes, url, tarball, sha256) oder None. Wirft bei Netzfehlern.
     Verwaltet ein Style Kit PWA-Tray, ohne Anfrage None."""
     if kit_verwaltet():
         return None
@@ -121,13 +138,26 @@ def check(repo=REPO, tok=None):
     v = rel.get("tag_name", "").lstrip("vV")
     if not v or _ver(v) <= _ver(VERSION):
         return None
-    asset = next((a["url"] for a in rel.get("assets", []) if a["name"].endswith(".tar.gz")), None)
+    assets = {a["name"]: a["url"] for a in rel.get("assets", [])}
+    name = next((n for n in assets if n.endswith(".tar.gz")), None)
+    asset = assets.get(name)
     return {"version": v, "notes": rel.get("body") or "", "url": rel.get("html_url"),
-            "tarball": asset or rel["tarball_url"], "is_asset": bool(asset)}
+            "tarball": asset or rel["tarball_url"], "is_asset": bool(asset),
+            "sha256": assets.get(f"{name}.sha256")}
 
 
 def is_git():
     return (APP_DIR / ".git").exists()
+
+
+def _pruefen(pkg, info, tok=None):
+    """Vergleicht das Paket mit der Prüfsumme aus dem Release (release.sh legt sie immer dazu)."""
+    if not info.get("sha256"):
+        raise RuntimeError("Prüfsumme fehlt im Release, Update nicht eingespielt")
+    with _get(info["sha256"], tok, "application/octet-stream") as r:
+        soll = (r.read(4096).decode("ascii", "replace").split() or [""])[0].lower()
+    if hashlib.sha256(pkg.read_bytes()).hexdigest() != soll:
+        raise RuntimeError("Prüfsumme stimmt nicht, Update nicht eingespielt")
 
 
 def install(info, tok=None):
@@ -144,6 +174,8 @@ def install(info, tok=None):
         accept = "application/octet-stream" if info.get("is_asset") else "application/vnd.github+json"
         with _get(info["tarball"], tok, accept) as r, open(pkg, "wb") as f:
             shutil.copyfileobj(r, f)
+        if info.get("is_asset"):  # das Quellarchiv von GitHub (Release ohne Paket) hat keine Prüfsumme
+            _pruefen(pkg, info, tok)
         out = Path(tmp) / "x"
         with tarfile.open(pkg) as t:
             t.extractall(out, filter="data")

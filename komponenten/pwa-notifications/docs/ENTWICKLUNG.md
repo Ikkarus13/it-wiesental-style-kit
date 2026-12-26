@@ -39,6 +39,13 @@ Die Dateien liegen in `pwa-notifications@sascha/`.
 
 Das Skript setzt die Version, baut das Paket, taggt, pusht und legt das GitHub-Release an.
 
+Signierte Updates sind vorbereitet, aber noch nicht aktiv: Sobald der öffentliche Schlüssel
+als `pwa-notifications@sascha/release_key.pem` im Projekt liegt, verlangt das Release-Skript den privaten Schlüssel
+(`PWAN_SIGNING_KEY` oder `~/.config/pwa-notifications-release/signing-key.pem`) und legt `.sha256` und
+`.sig` dazu; ein Updater mit diesem Schlüssel nimmt nur noch passend signierte Pakete an.
+Ab da muss jedes Release signiert sein. Aufbau wie bei Startklar (Ed25519, `openssl pkeyutl`).
+Aktualisierung per `git pull` bleibt ungeprüft.
+
 ## Updates aus einem Git-Checkout
 
 Läuft die Erweiterung aus einem Git-Checkout (`./install.sh --entwicklung`), holt «Update installieren» den neuesten Stand per `git pull`.

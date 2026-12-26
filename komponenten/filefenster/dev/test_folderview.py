@@ -341,8 +341,8 @@ def cmd_ops(args):
             run_next()
         from filefenster.folderview import FolderView
 
-        def hook(created):
-            FolderView._after_paste(fv, created)
+        def hook(created, before=()):
+            FolderView._after_paste(fv, created, before)
             GLib.timeout_add(300, lambda: pasted() and False)
         fv._after_paste = hook
         fv.paste()
@@ -350,7 +350,7 @@ def cmd_ops(args):
     @step
     def s_paste_again():
         from filefenster.folderview import FolderView
-        fv._after_paste = lambda created: (FolderView._after_paste(fv, created),
+        fv._after_paste = lambda created, before=(): (FolderView._after_paste(fv, created, before),
                                            GLib.timeout_add(300, lambda: (
                                                check("zweite Kopie: 'a - Kopie (2).txt'",
                                                      os.path.exists(os.path.join(src, "a - Kopie (2).txt"))),
@@ -381,7 +381,7 @@ def cmd_ops(args):
 
         def loaded():
             from filefenster.folderview import FolderView
-            fv._after_paste = lambda created: (FolderView._after_paste(fv, created),
+            fv._after_paste = lambda created, before=(): (FolderView._after_paste(fv, created, before),
                                                GLib.timeout_add(300, lambda: (
                                                    check("Verschieben: b.txt im Ziel",
                                                          os.path.exists(os.path.join(dst, "b.txt"))),

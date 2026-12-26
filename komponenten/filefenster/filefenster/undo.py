@@ -44,16 +44,20 @@ def _ident(gfile):
 
 class Op:
     """pairs: rename/move/copy → (vorher, nachher); new → (None, neu);
-    trash/restore → (Datei am ursprünglichen Ort, None)."""
+    trash/restore → (Datei am ursprünglichen Ort, None).
+    fixed → (): der Vorgang (label) lässt sich nicht rückgängig machen (why)."""
 
-    def __init__(self, kind, pairs):
+    def __init__(self, kind, pairs, label="", why=""):
         self.kind = kind
+        self._label = label
+        self.why = why or ("Dabei wurden Elemente ersetzt oder zusammengeführt, oder er wurde "
+                           "mittendrin abgebrochen.")
         self.pairs = list(pairs)
-        self.idents = {}         # Pfad → _ident() der Dateien, die gerade dort sind
+        self.idents = None       # Pfad → _ident() der Dateien, die gerade dort sind
 
     @property
     def label(self):
-        return LABELS.get(self.kind, "")
+        return self._label or LABELS.get(self.kind, "")
 
     def files(self):
         return [b if b is not None else a for a, b in self.pairs]
@@ -75,6 +79,7 @@ class Op:
             ident = _ident(f)
             if ident is not None:
                 self.idents[f.get_path()] = ident
+        return self
 
     def changed(self, applied):
         """Liegt an einem der Orte inzwischen etwas anderes (umbenannt, ersetzt,
@@ -82,7 +87,7 @@ class Op:
         out = []
         for f in self.present(applied):
             path = f.get_path() if f is not None else None
-            want = self.idents.get(path) if path else None
+            want = self.idents.get(path) if path and self.idents else None
             if want is not None and _ident(f) != want:
                 out.append(path)
         return out
@@ -92,7 +97,8 @@ _undo, _redo, _listeners = [], [], []
 
 
 def record(op):
-    op.remember(True)
+    if op.idents is None:       # sonst schon im Hilfsthread abgefragt (langsames Laufwerk)
+        op.remember(True)
     _undo.append(op)
     del _undo[:-MAX]
     _redo.clear()
@@ -131,17 +137,24 @@ def undo(parent=None):
     if _undo:
         op = _undo.pop()
         _notify()
-        _apply(op, True, parent, lambda ok: _finish(op, ok, _redo, _undo))
+        _apply(op, True, parent, lambda ok, pairs=None: _finish(op, ok, _redo, _undo, pairs))
 
 
 def redo(parent=None):
     if _redo:
         op = _redo.pop()
         _notify()
-        _apply(op, False, parent, lambda ok: _finish(op, ok, _undo, _redo))
+        _apply(op, False, parent, lambda ok, pairs=None: _finish(op, ok, _undo, _redo, pairs))
 
 
-def _finish(op, ok, target, source):
+def _finish(op, ok, target, source, pairs=None):
+    """pairs: was wirklich bewegt wurde, mit den tatsächlichen Orten („Beide behalten“
+    gibt einen anderen Namen) – der Gegenschritt darf nur diese Dateien anfassen."""
+    if ok and pairs is not None:
+        if not pairs:           # alles ersetzt/zusammengeführt: kein Gegenschritt
+            _notify()
+            return
+        op.pairs = pairs
     # Hat nichts geklappt, bleibt der Schritt auf seinem Stapel
     if ok:
         op.remember(target is _undo)       # wieder ausgeführt bzw. rückgängig gemacht
@@ -151,6 +164,11 @@ def _finish(op, ok, target, source):
 
 def _apply(op, reverse, parent, then):
     from . import fileops
+    if op.kind == "fixed":
+        fileops.info_dialog(parent, "Rückgängig", f"Der letzte Vorgang ({op.label}) lässt sich "
+                            "nicht rückgängig machen.", op.why)
+        _notify()
+        return
     changed = op.changed(reverse)
     if changed:
         # Inzwischen umbenannt, ersetzt oder neu angelegt: nie die falsche Datei
@@ -176,16 +194,23 @@ def _apply(op, reverse, parent, then):
         return
     if op.kind == "move":
         pairs = [(b, a) if reverse else (a, b) for a, b in op.pairs]
-        fileops.transfer([p[0] for p in pairs], None, move=True, parent=parent,
-                         targets=[p[1] for p in pairs], record=False,
-                         on_done=lambda created: then(bool(created)))
+        job = fileops.transfer(
+            [p[0] for p in pairs], None, move=True, parent=parent,
+            targets=[p[1] for p in pairs], record=False,
+            on_done=lambda created: then(bool(created), [(b, a) if reverse else (a, b)
+                                                         for a, b in job.pairs]))
         return
     to_trash = (op.kind in _CREATED) == reverse
     if to_trash:
         fileops.delete(files, parent=parent, record=False,
-                       on_done=lambda deleted: then(bool(deleted)))
+                       on_done=lambda deleted: then(bool(deleted), _places(op, deleted)))
     else:
-        _untrash(files, parent, then)
+        _untrash(files, parent, lambda ok, new=(): then(ok, _places(op, new)))
+
+
+def _places(op, files):
+    """Paare des Vorgangs für diese (wirklich bewegten) Dateien."""
+    return [(None, f) if op.kind in ("copy", "new") else (f, None) for f in files]
 
 
 def _untrash(files, parent, then):
@@ -205,8 +230,11 @@ def _untrash(files, parent, then):
                              for p in sorted(wanted)])
         then(False)
         return
-    fileops.restore([g for _w, g in best.values()], parent=parent, record=False,
-                    on_done=lambda restored: then(bool(restored)))
+    job = fileops.restore([g for _w, g in best.values()], parent=parent, record=False,
+                          on_done=lambda restored: then(bool(restored),
+                                                        [b for _a, b in job.pairs]))
+    if job is None:         # nichts wiederherstellbar oder übersprungen
+        then(False)
 
 
 def reset():

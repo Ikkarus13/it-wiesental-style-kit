@@ -48,7 +48,8 @@ installieren“**. Ein Klick lädt die neue Version (bei einem Git-Checkout per 
 startet den Helfer neu und lässt Teams dabei, wo es ist. Ohne Update steht dort
 **„Nach Updates suchen“** für eine Prüfung von Hand.
 
-Updates kommen über die GitHub-Releases. Optional verwendet der Helfer für die Abfrage ein
+Updates kommen über die GitHub-Releases. Das Paket wird vor dem Einspielen mit der Prüfsumme
+aus dem Release verglichen. Optional verwendet der Helfer für die Abfrage ein
 Token aus `update_token` in der Konfiguration oder, falls vorhanden, das der GitHub-CLI
 (`gh auth token`).
 

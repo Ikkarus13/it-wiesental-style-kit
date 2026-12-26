@@ -275,6 +275,7 @@ class NavRow(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.host = host
         self._loc = None
+        self._shown = None          # (Ort, Brotkrumen), die gerade angezeigt werden
         self._crumbs = []
         self._menu = None           # offenes Menü am Leben halten
         self._menu_gen = 0
@@ -421,9 +422,15 @@ class NavRow(Gtk.Box):
     # Öffentliche API
     # ------------------------------------------------------------------
     def set_location(self, loc):
-        self._loc = loc
-        if self.is_editing():
+        # update_state kommt bei jeder Auswahl und jeder Änderung im Ordner: am selben
+        # Ort nichts neu aufbauen und vor allem eine laufende Eingabe nicht abbrechen
+        shown = (loc, _safe_crumbs(loc))
+        if shown == self._shown:
+            return
+        if self.is_editing() and (self._shown is None or loc != self._shown[0]):
             self._leave_edit(refocus=False)
+        self._shown = shown
+        self._loc = loc
         self.loc_icon.set_from_pixbuf(loc_pixbuf(loc, 16) if loc else None)
         self._rebuild_crumbs()
         try:
@@ -454,6 +461,9 @@ class NavRow(Gtk.Box):
 
     def focus_address(self):
         self._enter_edit()
+
+    def stop_editing(self):
+        self._leave_edit(refocus=False)
 
     def focus_search(self):
         self.search.grab_focus()
@@ -950,11 +960,9 @@ class NavRow(Gtk.Box):
             if not base:
                 return
             expanded = os.path.join(base, expanded)
-        if not os.path.isdir(expanded):
-            return
 
-        def ready(items):
-            if gen != self._compl_gen or not self.is_editing():
+        def ready(items):       # None: kein Ordner (nie vorher fragen – Laufwerk kann hängen)
+            if items is None or gen != self._compl_gen or not self.is_editing():
                 return
             self._compl_store.clear()
             for d in items or []:

@@ -20,12 +20,14 @@ nicht verschachtelt, TAR/7z/RAR/CAB bleiben schreibgeschützt):
                                        Hintergrundvorgang (ZipEditJob), danach
                                        hängt remount() das Archiv neu ein und
                                        lädt die Ansichten neu (gvfs merkt sich
-                                       sonst den alten Inhalt). Ohne Rückgängig.
+                                       sonst den alten Inhalt). Ohne Rückgängig
+                                       (Strg+Z meldet das).
 """
 import bisect
+import contextlib
 import errno
+import lzma
 import os
-import secrets
 import shutil
 import stat
 import struct
@@ -35,6 +37,7 @@ import threading
 import time
 import weakref
 import zipfile
+import zlib
 
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
@@ -43,6 +46,10 @@ from . import fileops, places
 _TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 _7Z = (".7z", ".rar", ".cab")      # über 7z bzw. gvfs (libarchive)
 CHUNK = 1 << 20
+# Fehler eines einzelnen ZIP-Eintrags (kaputt, unbekanntes Verfahren) – kein Grund aufzuhören
+_BAD_ENTRY = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, NotImplementedError)
+# Hier scheitert nicht der Eintrag, sondern das Ziel (voll, gezogen, schreibgeschützt)
+_TARGET_GONE = (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS, errno.ENOTCONN)
 
 
 def _ext(name):
@@ -136,21 +143,65 @@ def untrack(view):
         GLib.timeout_add(100 + 600 * i, _maybe_unmount, root)
 
 
+_unmounting = set()      # Wurzeln, deren Aushängen gerade läuft
+
+
 def _maybe_unmount(root):
     if any(root in roots for roots in _shown.values()):
         return False
+    if _busy(root):          # ein Vorgang liest noch daraus: später nochmals
+        return True
     try:
         mount = Gio.File.new_for_uri(root).find_enclosing_mount(None)
     except GLib.Error:
         return False
 
     def done(m, res):
+        _unmounting.discard(root)
         try:
             m.unmount_with_operation_finish(res)
         except GLib.Error:
             pass
+    _unmounting.add(root)
     mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, None, None, done)
     return False
+
+
+def ensure_mounted(files, cancellable=None):
+    """Aus einem Vorgang (Thread): Archive der Quellen einhängen, die inzwischen
+    ausgehängt sind – z. B. im ZIP kopiert, in einen anderen Ordner gewechselt,
+    eingefügt. Fehler melden die Quellen danach selbst."""
+    todo = []
+    for g in files:
+        for root in reversed(_roots(g.get_uri())):       # äusseres Archiv zuerst
+            if root not in todo:
+                todo.append(root)
+    for root in todo:
+        ready = threading.Event()
+
+        def start(root=root, ready=ready):
+            if root in _unmounting:
+                return True                  # erst fertig aushängen lassen
+            if _mounted(root):
+                ready.set()
+                return False
+            _seen.add(root)
+            op = Gtk.MountOperation.new(None) if Gdk.Display.get_default() else None
+
+            def done(f, res):
+                try:
+                    f.mount_enclosing_volume_finish(res)
+                except GLib.Error:
+                    pass
+                ready.set()
+                GLib.timeout_add(1500, _maybe_unmount, root)     # nach dem Vorgang wieder weg
+            Gio.File.new_for_uri(root).mount_enclosing_volume(
+                Gio.MountMountFlags.NONE, op, cancellable, done)
+            return False
+        GLib.timeout_add(20, start)
+        while not ready.wait(0.2):
+            if cancellable is not None:
+                cancellable.set_error_if_cancelled()
 
 
 def is_archive(name):
@@ -167,10 +218,9 @@ def _part_file(directory, name):
     """Neue, leere Hilfsdatei „.Name.xxxxxxxx.part“ in directory – exklusiv
     angelegt (überschreibt nie eine vorhandene Datei, folgt keinem Link,
     zwei Vorgänge kommen sich nicht in die Quere). → (Dateiobjekt, Pfad)"""
-    stem = os.fsdecode(os.fsencode(name)[:120])
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     for _i in range(100):
-        path = os.path.join(directory, f".{stem}.{secrets.token_hex(4)}.part")
+        path = os.path.join(directory, fileops.part_name(name))
         try:
             fd = os.open(path, flags, 0o666)
         except FileExistsError:
@@ -258,6 +308,20 @@ class ZipJob(fileops._Job):
             zi.external_attr = (stat.S_IFLNK | 0o777) << 16
             zf.writestr(zi, os.fsencode(os.readlink(path)))
             return
+        count, start = len(zf.filelist), zf.start_dir
+        try:
+            self._add_file(zf, fd, arc)
+        except BaseException:
+            # zipfile schliesst auch einen halb gelesenen Eintrag gültig ab – wieder
+            # entfernen, sonst läge unbemerkt eine abgeschnittene Datei im ZIP
+            del zf.filelist[count:]
+            zf.NameToInfo.pop(arc, None)
+            zf.start_dir = start
+            zf.fp.seek(start)
+            zf.fp.truncate()
+            raise
+
+    def _add_file(self, zf, fd, arc):
         with os.fdopen(fd, "rb") as fin:
             st = os.fstat(fin.fileno())
             if not stat.S_ISREG(st.st_mode):
@@ -380,6 +444,15 @@ def compress(files, parent=None, on_done=None):
 # ======================================================================
 # Extrahieren
 # ======================================================================
+class _Stopped(Exception):
+    """Extrahieren abgebrochen, schon gemeldet."""
+
+
+def _drop_file(path):
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
 class ExtractJob(fileops._Job):
     kind = "extract"
 
@@ -390,6 +463,7 @@ class ExtractJob(fileops._Job):
         self.dest = dest_dir            # Gio.File
         self.on_done = on_done
         self.created = []               # neu entstandene Elemente oben im Ziel
+        self.fixed = False              # auch in Vorhandenes geschrieben: nicht rückgängig machbar
         self._all_choice = None
 
     def _call_done(self):
@@ -402,6 +476,18 @@ class ExtractJob(fileops._Job):
             g = Gio.File.new_for_path(top)
             if not any(g.equal(c) for c in self.created):
                 self.created.append(g)
+        else:
+            self.fixed = True       # ersetzt oder in einen vorhandenen Ordner gelegt
+
+    def _entry_failed(self, name, exc):
+        """OSError eines Eintrags: melden, die übrigen gehen weiter – ausser das Ziel
+        nimmt gar nichts mehr an."""
+        msg = exc.strerror or str(exc) or type(exc).__name__
+        if exc.errno in _TARGET_GONE:
+            self.errors.append((name, f"{msg}. Das Extrahieren wurde hier abgebrochen – "
+                                "dieses und die folgenden Elemente fehlen im Ziel."))
+            raise _Stopped from exc
+        self.errors.append((name, msg))
 
     def _decide(self, out, name, size, mtime):
         """→ Zielpfad oder None (überspringen) bei bestehender Datei."""
@@ -447,9 +533,19 @@ class ExtractJob(fileops._Job):
         except GLib.Error as exc:
             if not fileops._cancelled(exc):
                 self._err(self.archive, exc)
+        except _Stopped:
+            pass
         except Exception as exc:    # BadZipFile, TarError, zlib.error, EOFError, LZMAError …
-            self.errors.append((self.archive.get_basename(), str(exc) or type(exc).__name__))
+            msg = str(exc) or type(exc).__name__
+            if 0 < self.done_items < self.total_items:
+                msg += " – das Extrahieren wurde abgebrochen, die übrigen Elemente fehlen."
+            self.errors.append((self.archive.get_basename(), msg))
         finally:
+            if fresh and self.errors:
+                try:
+                    os.rmdir(dest)             # nichts extrahiert: keinen leeren Ordner zurücklassen
+                except OSError:
+                    pass
             if fresh and os.path.isdir(dest):
                 self.created = [self.dest]     # Rückgängig entfernt den ganzen neuen Ordner
             self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
@@ -462,43 +558,107 @@ class ExtractJob(fileops._Job):
             self.total_items = len(members)
             self.total_bytes = sum(m.file_size for m in members)
             self.phase = "run"
+            locked = sum(1 for m in members if m.flag_bits & _F_ENCRYPTED)
+            if locked:
+                self.errors.append((os.path.basename(path), "Das Archiv ist mit einem Passwort "
+                                    "geschützt. FileFenster kann verschlüsselte Dateien nicht "
+                                    "extrahieren" + (" – die übrigen werden extrahiert."
+                                                     if locked < len(members) else ".")))
+            links = []
             for m in members:
                 self._checkpoint()
-                out = _safe_join(dest, m.filename)
                 self.current = os.path.basename(m.filename.rstrip("/"))
-                if out is None and m.is_dir() and _is_root(m.filename):
-                    pass                     # „./“ = das Ziel selbst
-                elif out is None:
-                    self.errors.append((m.filename, "Unzulässiger Pfad im Archiv – übersprungen."))
-                elif m.is_dir():
-                    os.makedirs(out, exist_ok=True)
-                    self._note_top(dest, out, before)
-                else:
-                    mtime = time.mktime(m.date_time + (0, 0, -1))
-                    out = self._decide(out, m.filename, m.file_size, mtime)
-                    if out is not None:
-                        os.makedirs(os.path.dirname(out), exist_ok=True)
-                        # eigene Hilfsdatei (nie „Name.part“: die könnte es geben)
-                        fh, tmp = _part_file(os.path.dirname(out), os.path.basename(out))
-                        try:
-                            with fh as fout, zf.open(m) as fin:
-                                while True:
-                                    self._checkpoint()
-                                    buf = fin.read(CHUNK)
-                                    if not buf:
-                                        break
-                                    fout.write(buf)
-                                    self.done_bytes += len(buf)
-                            os.replace(tmp, out)
-                        finally:
-                            if os.path.lexists(tmp):
-                                os.remove(tmp)
-                        mode = (m.external_attr >> 16) & 0o777
-                        if mode and m.create_system == 3:
-                            os.chmod(out, mode | stat.S_IRUSR | stat.S_IWUSR)
-                        os.utime(out, (mtime, mtime))
-                        self._note_top(dest, out, before)
+                if not m.flag_bits & _F_ENCRYPTED:
+                    try:
+                        self._zip_member(zf, m, dest, before, links)
+                    except _BAD_ENTRY as exc:      # dieser Eintrag – die übrigen gehen
+                        self.errors.append((m.filename, f"Der Eintrag ist beschädigt oder "
+                                            f"nicht lesbar: {exc or type(exc).__name__}"))
+                    except OSError as exc:
+                        self._entry_failed(m.filename, exc)
                 self.done_items += 1
+            # Verknüpfungen zuletzt: so wird nie durch eine hindurch geschrieben
+            for m, out in links:
+                self._checkpoint()
+                try:
+                    self._zip_link(zf, m, out, dest, before)
+                except OSError as exc:
+                    self._entry_failed(m.filename, exc)
+
+    def _zip_member(self, zf, m, dest, before, links):
+        out = _safe_join(dest, m.filename)
+        if out is None:
+            if not (m.is_dir() and _is_root(m.filename)):     # „./“ = das Ziel selbst
+                self.errors.append((m.filename, "Unzulässiger Pfad im Archiv – übersprungen."))
+            return
+        if m.is_dir():
+            if not os.path.isdir(out):
+                os.makedirs(out)
+                self._note_top(dest, out, before)
+            return
+        if m.create_system == 3 and stat.S_ISLNK(m.external_attr >> 16):
+            links.append((m, out))
+            return
+        mtime = time.mktime(m.date_time + (0, 0, -1))
+        out = self._decide(out, m.filename, m.file_size, mtime)
+        if out is None:
+            return
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        # eigene Hilfsdatei (nie „Name.part“: die könnte es geben)
+        fh, tmp = _part_file(os.path.dirname(out), os.path.basename(out))
+        try:
+            with fh as fout, zf.open(m) as fin:
+                while True:
+                    self._checkpoint()
+                    buf = fin.read(CHUNK)
+                    if not buf:
+                        break
+                    fout.write(buf)
+                    self.done_bytes += len(buf)
+            os.replace(tmp, out)
+        except BaseException:
+            _drop_file(tmp)
+            raise
+        self._note_top(dest, out, before)
+        # Rechte und Zeit gehen nicht überall (Netzlaufwerke, FAT) – die Datei ist trotzdem da
+        with contextlib.suppress(OSError):
+            os.utime(out, (mtime, mtime))
+        mode = (m.external_attr >> 16) & 0o777
+        if mode and m.create_system == 3:
+            with contextlib.suppress(OSError):
+                os.chmod(out, mode | stat.S_IRUSR | stat.S_IWUSR)
+
+    def _zip_link(self, zf, m, out, dest, before):
+        """Verknüpfung nur anlegen, wenn sie im Zielordner bleibt (wie bei TAR)."""
+        try:
+            target = os.fsdecode(zf.read(m)) if m.file_size <= 4096 else ""
+        except _BAD_ENTRY as exc:
+            self.errors.append((m.filename, f"Der Eintrag ist beschädigt oder nicht lesbar: {exc}"))
+            return
+        parts = target.split("/")
+        while parts and parts[0] in (".", ".."):
+            parts.pop(0)
+        root, folder = os.path.realpath(dest), os.path.realpath(os.path.dirname(out))
+        real = os.path.realpath(os.path.join(folder, target)) if "\0" not in target else ""
+        if not target or target.startswith("/") or ".." in parts \
+                or any(p != root and not p.startswith(root.rstrip("/") + "/") for p in (folder, real)):
+            self.errors.append((m.filename, "Die Verknüpfung zeigt aus dem Zielordner hinaus – "
+                                "übersprungen."))
+            return
+        out = self._decide(out, m.filename, m.file_size, time.mktime(m.date_time + (0, 0, -1)))
+        if out is None:
+            return
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        fh, tmp = _part_file(os.path.dirname(out), os.path.basename(out))
+        fh.close()
+        try:
+            os.remove(tmp)
+            os.symlink(target, tmp)
+            os.replace(tmp, out)
+        except BaseException:
+            _drop_file(tmp)
+            raise
+        self._note_top(dest, out, before)
 
     def _tar(self, path, dest, before):
         with tarfile.open(path) as tf:
@@ -506,15 +666,21 @@ class ExtractJob(fileops._Job):
             self.total_items = len(members)
             self.total_bytes = sum(m.size for m in members if m.isfile())
             self.phase = "run"
+            placed = set()          # von uns unter ihrem eigenen Namen ausgepackt
             for m in members:
                 self._checkpoint()
                 self.current = os.path.basename(m.name)
-                self._tar_member(tf, m, dest, before)
+                try:
+                    self._tar_member(tf, m, dest, before, placed)
+                except OSError as exc:
+                    if exc.errno is None:      # nicht vom Dateisystem: das Archiv ist beschädigt
+                        raise
+                    self._entry_failed(m.name, exc)
                 if m.isfile():
                     self.done_bytes += m.size
                 self.done_items += 1
 
-    def _tar_member(self, tf, m, dest, before):
+    def _tar_member(self, tf, m, dest, before, placed):
         out = _safe_join(dest, m.name)
         if out is None:
             if not (m.isdir() and _is_root(m.name)):     # „./“ = das Ziel selbst
@@ -530,29 +696,44 @@ class ExtractJob(fileops._Job):
             final = self._decide(out, m.name, m.size, m.mtime)
             if final is None:
                 return
-        tmp = None
-        if not m.isdir() and os.path.lexists(final):
-            # Ersetzen: erst vollständig auspacken, dann austauschen
-            tmp = os.path.join(os.path.dirname(final), ".{}.{}.part".format(
-                os.fsdecode(os.fsencode(os.path.basename(final))[:120]), secrets.token_hex(4)))
+        tmp, existed = None, m.isdir() and os.path.isdir(out)
+        if not m.isdir():      # erst vollständig auspacken, dann an seinen Platz
+            tmp = os.path.join(os.path.dirname(final), fileops.part_name(os.path.basename(final)))
+        entry, seen = m, 0
+        while entry.islnk() and _safe_join(dest, entry.linkname) not in placed and seen < 40:
+            # Fester Link auf eine übersprungene oder umbenannte Datei: dort liegt jetzt
+            # etwas Fremdes – den Inhalt darum aus dem Archiv nehmen
+            try:
+                entry, seen = tf.getmember(entry.linkname), seen + 1
+            except KeyError:
+                self.errors.append((m.name, "Die Datei, auf die der Eintrag verweist, "
+                                    "fehlt im Archiv."))
+                return
+        if entry.islnk() and seen >= 40:
+            self.errors.append((m.name, "Unzulässige Verknüpfung im Archiv – übersprungen."))
+            return
         try:
             # genau dorthin, wo geprüft wurde (auch bei „\\“ im Namen)
-            tf.extract(m.replace(name=os.path.relpath(tmp or final, dest)), dest, filter="data")
+            tf.extract(entry.replace(name=os.path.relpath(tmp or final, dest)), dest, filter="data")
             if tmp:
                 os.replace(tmp, final)
+                if final == out:
+                    placed.add(out)
         except tarfile.FilterError as exc:
             self.errors.append((m.name, str(exc)))
             return
         finally:
-            if tmp and os.path.lexists(tmp):
-                os.remove(tmp)
-        self._note_top(dest, final, before)
+            if tmp:            # auch nach Erfolg: Hardlink auf dieselbe Datei wie das Ziel
+                _drop_file(tmp)
+        if not existed:
+            self._note_top(dest, final, before)
 
     def _7z(self, path, dest, before):
         self.total_bytes = 100
         self.phase = "run"
         self.current = os.path.basename(path)
-        problem = sevenzip_precheck(path)
+        tops = set()
+        problem = sevenzip_precheck(path, tops=tops)
         if problem:
             self.errors.append((os.path.basename(path), problem))
             return
@@ -585,7 +766,12 @@ class ExtractJob(fileops._Job):
             proc.wait()
         if proc.returncode not in (0, None) and not self.is_cancelled():
             self.errors.append((os.path.basename(path), "\n".join(out[-3:]) or "7z-Fehler"))
+        # -aou ersetzt nie etwas, legt aber in vorhandene Ordner ab
+        self.fixed = any(p in before and os.path.isdir(p)
+                         for p in (os.path.join(dest, t) for t in tops))
         for n in os.listdir(dest):
+            if os.path.join(dest, n) in before:
+                continue
             self._note_top(dest, os.path.join(dest, n), before)
 
 
@@ -609,10 +795,10 @@ def sevenzip_links_safe():
     return _7Z_LINKS_SAFE
 
 
-def sevenzip_precheck(path, links_safe=None):
+def sevenzip_precheck(path, links_safe=None, tops=None):
     """Inhaltsverzeichnis prüfen, BEVOR 7z etwas schreibt → Fehlertext oder None.
     Abgewiesen: absolute Pfade, „..“, und Verknüpfungen, wenn dieses 7z sie
-    nicht sicher behandelt."""
+    nicht sicher behandelt. In tops (set) landen die Namen der obersten Ebene."""
     try:
         r = subprocess.run(["7z", "l", "-slt", "-spd", "--", path], capture_output=True,
                            text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=300)
@@ -636,6 +822,8 @@ def sevenzip_precheck(path, links_safe=None):
             parts = val.replace("\\", "/").split("/")
             if val.startswith(("/", "\\")) or ".." in parts or (len(val) > 2 and val[1] == ":" and val[2] in "/\\"):
                 return f"Unzulässiger Pfad im Archiv: {places.safe_text(val)} – nichts extrahiert."
+            if tops is not None:
+                tops.add(next((p for p in parts if p not in ("", ".")), "."))
         elif key in ("Attributes", "Mode"):
             bits = val.split()
             if bits and bits[-1].startswith("l"):
@@ -651,14 +839,17 @@ def sevenzip_precheck(path, links_safe=None):
 
 def extract(archive, dest_dir, parent=None, on_done=None):
     def done(created, errors):
+        from . import undo
+        if job.fixed:       # sonst nähme Strg+Z den Vorgang davor zurück
+            undo.record(undo.Op("fixed", [], label="Extrahieren"))
         if created:
-            from . import undo
             undo.record(undo.Op("new", [(None, g) for g in created]))
         if errors:
             fileops.show_errors(parent, "Einige Elemente konnten nicht extrahiert werden.", errors)
         if on_done:
             on_done(created)
-    return fileops._start(ExtractJob(archive, dest_dir, done), parent)
+    job = ExtractJob(archive, dest_dir, done)
+    return fileops._start(job, parent)
 
 
 def default_dest(archive):
@@ -962,7 +1153,7 @@ class ZipEditJob(fileops._Job):
 
     # -- Ablauf (Thread) ---------------------------------------------------
     def run(self):
-        tmp = None
+        tmp, written = None, True
         lock, locked = _lock(self.path), False
         try:
             while not lock.acquire(timeout=0.2):     # gleiche ZIP: nacheinander
@@ -1010,7 +1201,10 @@ class ZipEditJob(fileops._Job):
                 os.chmod(tmp, stat.S_IMODE(now.st_mode))
                 os.replace(tmp, self.path)
                 self.committed = True
-            self._remove_moved()
+            if self.move:       # Stick: Quellen erst löschen, wenn die ZIP dort angekommen ist
+                written = self._flush()
+                if written:
+                    self._remove_moved()
         except GLib.Error as exc:
             if not fileops._cancelled(exc):
                 self._err(self.zip, exc)
@@ -1025,7 +1219,8 @@ class ZipEditJob(fileops._Job):
                     os.remove(tmp)
             except OSError:
                 pass
-            self._flush()       # USB-Stick: erst fertig, wenn alles auf dem Stick ist
+            if written:         # sonst schon gemeldet
+                self._flush()   # USB-Stick: erst fertig, wenn alles auf dem Stick ist
             self.phase = "done"
             GLib.idle_add(self._finish)
 
@@ -1114,6 +1309,7 @@ class ZipEditJob(fileops._Job):
 
     def _plan_add(self, infos):
         adds = []
+        ensure_mounted(self.sources, self.cancellable)
         for src in self.sources:
             self.cancellable.set_error_if_cancelled()
             if self.zip.equal(src) or self.zip.has_prefix(src) or _contains_real(src, self.path) \
@@ -1194,8 +1390,7 @@ class ZipEditJob(fileops._Job):
             for old in self._files.pop(path, []):
                 if isinstance(old, tuple):       # in diesem Vorgang schon vorgemerkt
                     adds[:] = [a for a in adds if a[2] != path]
-                    if old[1] in self._moved_files:
-                        self._moved_files.remove(old[1])
+                    self._moved_files = [m for m in self._moved_files if m[0] is not old[1]]
                 else:
                     self._drop.add(id(old))
         kind = "link" if ftype == Gio.FileType.SYMBOLIC_LINK else "file"
@@ -1205,7 +1400,7 @@ class ZipEditJob(fileops._Job):
         if kind == "file":
             self.total_bytes += info.get_size()
         if movable:
-            self._moved_files.append(src)
+            self._moved_files.append((src, info))
         return True
 
     def _resolve(self, src, sinfo, folder, name):
@@ -1358,8 +1553,11 @@ class ZipEditJob(fileops._Job):
         """Verschieben: Quellen erst löschen, wenn die ZIP-Datei ersetzt ist."""
         if not (self.move and self.committed):
             return
-        for f in self._moved_files:
+        for f, info in self._moved_files:
             try:
+                if not fileops._unchanged(f, info):
+                    self.errors.append((fileops._display(f), fileops._CHANGED))
+                    continue
                 f.delete(self.cancellable)
             except GLib.Error as exc:
                 if fileops._cancelled(exc):
@@ -1469,6 +1667,12 @@ def remount(root, then=None):
 # -- Öffentliche Vorgänge (Hauptthread) ----------------------------------
 def _edit(job, parent, on_done, title, after=None):
     def done(j):
+        if j.committed:         # sonst nähme Strg+Z den Vorgang davor zurück
+            from . import undo
+            label = {"add": undo.LABELS["move" if j.move else "copy"], "delete": undo.LABELS["trash"],
+                     "rename": undo.LABELS["rename"], "mkdir": "Neuer Ordner"}[j.op]
+            undo.record(undo.Op("fixed", [], label=label,
+                                why="Änderungen in einer ZIP-Datei lassen sich nicht zurücknehmen."))
         if j.errors:
             fileops.show_errors(parent, title, j.errors)
         if after:

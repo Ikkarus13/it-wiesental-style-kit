@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.5.2
+
+- Anruf-Knöpfe: Das Teams-Tastenkürzel wird erst gedrückt, wenn das Teams-Fenster wirklich den Fokus hat. Kommt es innert 2 Sekunden nicht nach vorne, wird nichts gedrückt und eine Meldung erscheint. Vorher konnte das Kürzel im falschen Programm landen.
+
 ## 1.5.1
 
 - install.sh --update: Eine abgeschaltete Erweiterung bleibt bei einem Update abgeschaltet.

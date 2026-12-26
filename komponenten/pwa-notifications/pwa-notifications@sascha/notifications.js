@@ -32,6 +32,7 @@ let daemon = null;
 let cfg = null;         // Objekt mit den Einstellungen (Controller in extension.js)
 let mutedCount = 0;
 let keyboard = null;    // virtuelle Tastatur für die Anruf-Knöpfe
+let callTimer = 0;      // wartet auf den Fokus des Teams-Fensters
 
 // Teams schickt bei Anrufen nur «X ruft Sie an.» ohne Knöpfe. Die Erweiterung hängt eigene an;
 // ein Klick holt das Teams-Fenster nach vorne und drückt das Teams-Tastenkürzel.
@@ -315,9 +316,23 @@ function handleCallAction(ndata, action) {
     if (!windows.length)
         return;
     let previous = global.display.focus_window;
+    if (callTimer)
+        GLib.source_remove(callTimer);
     Main.activateWindow(windows[0]);
-    // Teams braucht den Fokus, bevor das Kürzel ankommt
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+    // Teams braucht den Fokus, bevor das Kürzel ankommt (frühestens nach 350 ms und erst, wenn er
+    // 100 ms gehalten hat). Kommt er nicht, nichts drücken: Das Kürzel ginge ans falsche Fenster.
+    let elapsed = 0, focused = 0;
+    callTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        elapsed += 50;
+        focused = global.display.focus_window === windows[0] ? focused + 1 : 0;
+        if (elapsed < 350 || focused < 3) {
+            if (elapsed < 2000)
+                return GLib.SOURCE_CONTINUE;
+            callTimer = 0;
+            cfg._notify('Teams kam nicht in den Vordergrund', 'Bitte den Anruf direkt in Teams bedienen.');
+            return GLib.SOURCE_REMOVE;
+        }
+        callTimer = 0;
         pressShortcut(CALL_KEYS[action]);
         // Nach dem Ablehnen zurück zum Fenster, in dem man gerade war
         if (action === 'pwan-call-decline' && previous && previous !== windows[0])
@@ -360,6 +375,9 @@ function uninstall() {
         delete daemon._notifyForSource;
         delete daemon._emitActionInvoked;
     }
+    if (callTimer)
+        GLib.source_remove(callTimer);
+    callTimer = 0;
     keyboard = null;
     delete Main.messageTray._showNotificationCompleted;
     daemon = null;

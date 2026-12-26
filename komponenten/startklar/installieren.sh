@@ -8,7 +8,7 @@
 #
 #   ./installieren.sh                     installieren + altes Menü in der Leiste ersetzen
 #   ./installieren.sh --leiste-lassen     installieren, Leiste nicht ändern
-#   ./installieren.sh --altes-menue       Leiste wieder wie vorher (altes Menü zurück)
+#   ./installieren.sh --altes-menue       Startknopf wieder durch das alte Menü ersetzen
 #   ./installieren.sh --update            (vom Updater) installieren, Leiste nicht ändern
 #
 # Entfernen: ./deinstallieren.sh

@@ -119,10 +119,11 @@ def fit_flowboxes(scrolled, flows, tile_w, spacing=4, chrome=40):
     scrolled.connect("size-allocate", on_alloc)
 
 
-def tile_subtitle(uri):
+def tile_subtitle(uri, clouds=None):
     """Zweite Zeile einer Schnellzugriff-Kachel wie bei Windows:
     Spezialordner -> "Dieser PC" (bzw. das OneDrive, in dem sie liegen),
-    sonst der Name des übergeordneten Ordners."""
+    sonst der Name des übergeordneten Ordners. clouds: places.cloud_dirs(), wenn
+    schon bekannt (durchsucht jedes Mal das ganze Home samt OneDrive)."""
     if places.is_virtual(uri):
         return ""
     path = places.local_path(uri)
@@ -130,7 +131,7 @@ def tile_subtitle(uri):
         return "Netzwerk"
     norm = os.path.normpath(path)
     onedrive = None
-    for d in places.cloud_dirs():
+    for d in places.cloud_dirs() if clouds is None else clouds:
         od = os.path.normpath(d["path"])
         if norm == od:
             return "Dieser PC"
@@ -155,7 +156,7 @@ def tile_pixbuf(uri, size=48):
 
 
 class _FolderTile(Gtk.FlowBoxChild):
-    def __init__(self, uri, pinned=True):
+    def __init__(self, uri, pinned=True, clouds=None):
         super().__init__()
         self.uri = uri
         self.pinned = pinned
@@ -178,7 +179,7 @@ class _FolderTile(Gtk.FlowBoxChild):
         lab.get_style_context().add_class("tile-name")
         text.pack_start(lab, False, False, 0)
         line2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        sub = Gtk.Label(label=tile_subtitle(uri), xalign=0)
+        sub = Gtk.Label(label=tile_subtitle(uri, clouds), xalign=0)
         sub.set_ellipsize(Pango.EllipsizeMode.END)
         sub.get_style_context().add_class("tile-sub")
         line2.pack_start(sub, True, True, 0)
@@ -328,8 +329,9 @@ class HomeView(Gtk.ScrolledWindow):
         uris = list(pinned)
         if self.config.get("show_frequent", True):
             uris += [u for u in self._frequent if u not in pinned]
+        clouds = places.cloud_dirs() if uris else []
         for uri in uris:
-            tile = _FolderTile(uri, pinned=uri in pinned)
+            tile = _FolderTile(uri, pinned=uri in pinned, clouds=clouds)
             self.flow.add(tile)
             if uri == keep:
                 self._busy = True

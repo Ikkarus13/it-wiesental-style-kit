@@ -501,7 +501,8 @@ class App(FileFensterApp):
               open(Z, "rb").read() == before and not job.committed
               and not any(n.endswith(".part") for n in os.listdir(T)))
 
-        check("Kein Rückgängig für ZIP-Änderungen", not undo.can_undo())
+        check("ZIP-Änderungen: nichts Rückgängiges, Strg+Z meldet es",
+              undo.can_undo() and all(op.kind == "fixed" for op in undo._undo))
         with zipfile.ZipFile(Z) as zf:
             check("ZIP-Datei unbeschädigt", zf.testzip() is None)
 

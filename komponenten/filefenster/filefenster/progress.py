@@ -18,6 +18,7 @@ from . import config, icons, places, theme
 
 SHOW_DELAY_MS = 700
 TICK_MS = 120
+CLICK_GUARD_MS = 400     # so lange nimmt nach guard() keine Rückfrage einen Klick an
 GREEN = "#06b025"
 PAUSED = "#c29c00"
 
@@ -94,9 +95,10 @@ def _icon_button(name, tooltip):
 # Ein Vorgang
 # ---------------------------------------------------------------------------
 class JobPanel(Gtk.Box):
-    def __init__(self, job, parent):
+    def __init__(self, job, parent, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.job = job
+        self.win = win           # ProgressWindow
         self.parent_win = parent
         self.created = time.monotonic()
         self.samples = []        # (Zeit, Bytes) der letzten Sekunden
@@ -282,8 +284,15 @@ class JobPanel(Gtk.Box):
             self._conflict_req = None
 
     # -- Konflikt ---------------------------------------------------------
+    def _answer(self, req, choice):
+        self.win.guard()
+        self.job.answer(choice, self._apply_all.get_active(), to=req)
+
     def _build_conflict(self, req):
         self._conflict_req = req
+        if len(self.win.panels) > 1:
+            self.win.guard()     # die Rückfragen darunter rutschen
+        self.conflict_box.set_sensitive(not self.win.guarded())
         for c in self.conflict_box.get_children():
             c.destroy()
         sinfo, dinfo = req["sinfo"], req["dinfo"]
@@ -333,7 +342,7 @@ class JobPanel(Gtk.Box):
             b.set_sensitive(ok)
             if not ok:
                 b.set_tooltip_text("Ein Ordner und eine Datei können sich nicht ersetzen.")
-            b.connect("clicked", lambda _b, k=key: self.job.answer(k, self._apply_all.get_active()))
+            b.connect("clicked", lambda _b, k=key: self._answer(req, k))
             self.conflict_box.pack_start(b, False, False, 0)
         self.conflict_box.pack_start(self._apply_all, False, False, 6)
         self.conflict_box.show_all()
@@ -387,9 +396,12 @@ class ProgressWindow(Gtk.Window):
             ctx.add_class(c)
         self.panels = []
         self._timer = None
+        self._guard = None       # Zeitgeber von guard()
+        self._asked = False      # eine Rückfrage ist offen und wurde nach vorn geholt
         self._placed = False
         self._details = bool(config.get_config().get("progress_details", False))
         self.connect("delete-event", self._on_delete)
+        self.connect("focus-in-event", lambda *_: self.set_urgency_hint(False))
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(outer)
@@ -426,7 +438,7 @@ class ProgressWindow(Gtk.Window):
         self.resize(1, 1)
 
     def add_job(self, job, parent):
-        p = JobPanel(job, parent)
+        p = JobPanel(job, parent, self)
         self.panels.append(p)
         self.list.pack_start(p, False, False, 0)
         self._relabel()
@@ -442,12 +454,34 @@ class ProgressWindow(Gtk.Window):
         self._relabel()
         if not self.panels:
             self.hide()
-            self._placed = False
+            self._placed = self._asked = False
+            self.set_urgency_hint(False)
             if self._timer is not None:
                 GLib.source_remove(self._timer)
                 self._timer = None
         else:
+            self.guard()         # die übrigen Vorgänge rutschen nach
             self.resize(1, 1)
+
+    # -- Fehlklicks ---------------------------------------------------------
+    def guard(self):
+        """Kurz keine Rückfrage anklicken lassen: nach einer Antwort (Doppelklick)
+        und wenn sich die Vorgänge verschieben – sonst träfe der Klick die Rückfrage
+        eines anderen Vorgangs, die eben erst unter den Mauszeiger gerutscht ist."""
+        if self._guard is not None:
+            GLib.source_remove(self._guard)
+        self._guard = GLib.timeout_add(CLICK_GUARD_MS, self._unguard)
+        for p in self.panels:
+            p.conflict_box.set_sensitive(False)
+
+    def _unguard(self):
+        self._guard = None
+        for p in self.panels:
+            p.conflict_box.set_sensitive(True)
+        return False
+
+    def guarded(self):
+        return self._guard is not None
 
     def _relabel(self):
         for i, p in enumerate(self.panels):
@@ -480,12 +514,25 @@ class ProgressWindow(Gtk.Window):
             self.set_title(f"{len(self.panels)} Vorgänge werden ausgeführt")
         if want and not self.get_visible():
             self._place()
+            # Nie den Fokus nehmen: wer gerade tippt, träfe mit der Leertaste einen Knopf
+            self.set_focus_on_map(False)
             self.show()
-            self.present()
-        elif conflict and not self.is_active() and not getattr(self, "_presented", False):
-            self.present()
-        self._presented = conflict
+            self.set_focus(None)         # GTK wählt sonst beim Zeigen „Abbrechen“ vor
+            # Fensterverwaltungen legen ein Fenster ohne Fokus zuerst hinter das aktive
+            GLib.timeout_add(TICK_MS, self._raise)
+        elif conflict and not self.is_active() and not self._asked:
+            self._raise()
+        if conflict != self._asked:
+            self._asked = conflict
+            self.set_urgency_hint(conflict and not self.is_active())
         return True
+
+    def _raise(self):
+        """Nach vorn holen, ohne den Fokus zu nehmen (anders als present())."""
+        win = self.get_window()
+        if win is not None:
+            win.raise_()
+        return False
 
     def _place(self):
         if self._placed:

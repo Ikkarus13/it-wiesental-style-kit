@@ -1,5 +1,9 @@
 # Änderungen
 
+## 1.1.2
+
+- Kopiert man kurz nach dem Einfügen eines Emoji etwas Neues, bleibt es in der Zwischenablage. Vorher hat das Panel es mit dem alten Inhalt überschrieben.
+
 ## 1.1.1
 
 - Kit-Fassung: Liegt die Datei .kit-verwaltet im Programmordner, bleibt die eigene Update-Suche fest abgeschaltet (auch ohne verwaltet.json).

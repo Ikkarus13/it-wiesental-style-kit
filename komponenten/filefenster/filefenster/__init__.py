@@ -1,5 +1,5 @@
 """FileFenster – ein Datei-Explorer im Stil von Windows 11 für Linux (GTK3)."""
 
-VERSION = "0.16.4"
+VERSION = "0.16.5"
 APP_ID = "org.filefenster.App"
 APP_NAME = "FileFenster"

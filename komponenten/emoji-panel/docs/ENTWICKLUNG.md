@@ -46,3 +46,10 @@ gelesen.
 Neue Version veröffentlichen: Abschnitt in [`CHANGELOG.md`](../CHANGELOG.md) ergänzen,
 committen, dann [`./tools/release.sh X.Y.Z`](../tools/release.sh) (Fehlerbehebung → Patch,
 neue Funktion → Minor).
+
+Signierte Updates sind vorbereitet, aber noch nicht aktiv: Sobald der öffentliche Schlüssel
+als `release_key.pem` im Projekt liegt, verlangt das Release-Skript den privaten Schlüssel
+(`EMOJIPANEL_SIGNING_KEY` oder `~/.config/emoji-panel-release/signing-key.pem`) und legt `.sha256` und
+`.sig` dazu; ein Updater mit diesem Schlüssel nimmt nur noch passend signierte Pakete an.
+Ab da muss jedes Release signiert sein. Aufbau wie bei Startklar (Ed25519, `openssl pkeyutl`).
+Aktualisierung per `git pull` bleibt ungeprüft.

@@ -1,7 +1,20 @@
 # Änderungen
 
-## Unveröffentlicht
+## 1.2.6
 
+- Enthalten: Cloud Sync 2.6.1. Schützt die Desktop-Sicherung vor Datenverlust.
+  - Ordner werden beim Verschieben nach OneDrive zuerst kopiert und verglichen, erst dann werden die Originale gelöscht.
+  - Eingehängte Laufwerke, versteckte und schreibgeschützte Ordner bleiben auf dem PC. Gleichnamige Ordner in OneDrive werden nicht mehr überschrieben oder vermischt.
+  - Ist nicht eindeutig, was gelöscht werden soll, hält der Abgleich an und fragt nach; das Leistensymbol zeigt eine Warnung.
+- Enthalten: FileFenster 0.16.5.
+  - Ersetzen, Verschieben und Extrahieren verlieren keine Dateien mehr, wenn unterwegs etwas scheitert oder Quelle und Ziel dieselbe Datei sind.
+  - Rückgängig fasst nur Dateien an, die der Vorgang selbst angelegt oder bewegt hat.
+  - Hängende Laufwerke frieren das Fenster nicht mehr ein, grosse Ordner laden viel schneller.
+- Enthalten: Startklar 0.4.2. «Altes Menü zurück» tauscht nur noch den Startknopf, die übrige Leiste bleibt, wie sie ist. Die Update-Suche bleibt nach einem Verbindungsabbruch nicht mehr stehen.
+- Enthalten: Emoji-Panel 1.1.2. Kurz nach dem Einfügen Kopiertes bleibt in der Zwischenablage.
+- Enthalten: PWA-Benachrichtigungen 1.5.2. Die Anruf-Knöpfe drücken das Tastenkürzel nur noch, wenn Teams wirklich im Vordergrund ist.
+- Enthalten: PWA-Tray 1.1.3. Startet auch mit unvollständiger Knopfgrösse in der Konfiguration.
+- Enthalten: neuer Stand von Tray-Collapse. Symbole beendeter Programme bleiben nicht mehr leer zurück.
 - Entfernen von «Design» setzt nur noch Startknopf und Fensterliste an ihren alten Platz. Andere Applets und ihre Einstellungen bleiben in der Leiste. Auch das Farbschema (hell/dunkel für andere Programme) wird zurückgestellt; wurde «Design» mit einer früheren Kit-Version installiert, auf den Standardwert.
 - Scheitert bei einem Update ein Teil oder wird die Passwortabfrage abgebrochen, bietet die Verwaltung das Update weiter an, statt «auf dem neuesten Stand» zu melden. Dasselbe gilt, wenn mit einem neueren Paket nur einzelne Komponenten installiert wurden.
 - Scheitert das Entfernen einer Komponente, bleibt sie eingetragen und lässt sich erneut entfernen; der Grund wird angezeigt.

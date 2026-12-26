@@ -407,6 +407,8 @@ class TrayCollapseApplet extends Applet.IconApplet {
         let xapps = new Set();
         // In umgekehrter Reihenfolge zurück, damit die gemerkten Positionen stimmen.
         for (let e of entries.slice().reverse()) {
+            // Symbol inzwischen zerstört (Programm beendet): nicht als Leiche zurücklegen
+            if (e.actor.is_finalized?.()) continue;
             if (e.actor.get_parent() === this._grid) this._grid.remove_child(e.actor);
             if (e.parent && !e.parent.is_finalized?.() && e.actor.get_parent() === null)
                 e.parent.insert_child_at_index(e.actor, Math.max(0, e.index));
@@ -441,6 +443,19 @@ class TrayCollapseApplet extends Applet.IconApplet {
 
     _systrayKey(button) {
         return "systray:" + (button._tcRole || "").toLowerCase();
+    }
+
+    // Rolle eines Symbols, das schon vor diesem Applet da war: Cinnamon nennt sie nur beim
+    // Hinzufügen, also dieselbe Funktion noch einmal rechnen lassen (ohne echtes Signal).
+    _systrayRole(icon) {
+        let role = "";
+        try {
+            Object.getPrototypeOf(Main.statusIconDispatcher)._onTrayIconAdded.call(
+                { emit: (signal, i, r) => { role = r; } }, null, icon);
+        } catch (e) {
+            global.logWarning("tray-collapse: " + e);
+        }
+        return role;
     }
 
     // ---- Einhängen ----------------------------------------------------------
@@ -531,6 +546,9 @@ class TrayCollapseApplet extends Applet.IconApplet {
             applet._signalManager.disconnect("status-icon-added");
             applet._signalManager.connect(Main.statusIconDispatcher, "status-icon-added",
                 applet._onTrayIconAdded, applet);
+        }
+        for (let button of applet.button_box ? applet.button_box.get_children() : []) {
+            if (!button._tcRole && button.child) button._tcRole = this._systrayRole(button.child);
         }
         this._applySystray(applet);
     }

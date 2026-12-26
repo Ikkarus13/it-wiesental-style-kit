@@ -772,11 +772,20 @@ class App(Gtk.Application):
         self._own_texts = [(t, ts) for t, ts in self._own_texts if now - ts < 3_000_000]
         self._own_texts.append((text, now))
 
+    def _foreign_copy(self):
+        """Der Nutzer hat nach dem Einfügen selbst etwas kopiert: Das gilt, die gesicherte
+        alte Zwischenablage darf es nicht mehr überschreiben."""
+        self._saved = None
+        if self._restore_id:
+            GLib.source_remove(self._restore_id)
+            self._restore_id = 0
+
     def _clip_changed(self, cb, ev):
         def got(cb, text):
             now = GLib.get_monotonic_time()
             if any(t == text and now - ts < 3_000_000 for t, ts in self._own_texts):
                 return
+            self._foreign_copy()
             if text and text.strip():
                 if text in self.clips:
                     self.clips.remove(text)
@@ -787,6 +796,8 @@ class App(Gtk.Application):
             # Passwortmanager (KeePassXC u. a.) markieren Geheimnisse – nicht merken
             if not any(a.name() == 'x-kde-passwordManagerHint' for a in (atoms or [])):
                 cb.request_text(got)
+            else:
+                self._foreign_copy()
         cb.request_targets(targets)
 
     # --- Anzeige --------------------------------------------------------

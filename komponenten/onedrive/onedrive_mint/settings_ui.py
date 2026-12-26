@@ -174,15 +174,32 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(add, False, False, 8)
         box.show_all()
 
+    def _backup_active(self, acc):
+        """Solange Ordner in diesem OneDrive gesichert sind, zeigten Dokumente & Co. ins Leere."""
+        backup = self.app.engine.backup
+        if not backup.any_enabled() or backup.account_id() != acc.id:
+            return False
+        self.app.error_dialog("Zuerst die Sicherung beenden",
+                              f"Desktop, Dokumente oder Bilder sind mit „{acc.label}“ verbunden. Bitte "
+                              "zuerst im Reiter „Sicherung“ alle Sicherungen beenden.", self)
+        return True
+
     def _unlink(self, acc):
+        if self._backup_active(acc):
+            return
+
+        def work():
+            info = self.app.engine.unlink_info(acc.id)
+            GLib.idle_add(self._confirm_unlink, acc, *info)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _confirm_unlink(self, acc, pending, rescued):
         dlg = Gtk.MessageDialog(transient_for=self, modal=True,
                                 message_type=Gtk.MessageType.WARNING,
                                 buttons=Gtk.ButtonsType.NONE,
                                 text=(f"Synchronisierung von „{acc.label}“ beenden?"
                                       if acc.is_library else
                                       f"Verknüpfung von „{acc.label}“ aufheben?"))
-        pending = sum(len(rt.queue) for rt in self.app.engine.runtimes.values()
-                      if rt.account.id == acc.id)
         msg = ("Die Synchronisierung wird beendet. Ihre Dateien bleiben online "
                "erhalten; lokal zwischengespeicherte Kopien werden entfernt.")
         if not acc.is_library and any(r.account.parent_id == acc.id
@@ -192,12 +209,16 @@ class SettingsWindow(Gtk.Window):
         if pending:
             msg += f"\n\nAchtung: {pending} Datei(en) wurden noch nicht hochgeladen und gehen " \
                    "verloren!"
+        if rescued:
+            msg += (f"\n\n{rescued} vor dem Verbinden gespeicherte Datei(en) wurden noch nicht "
+                    f"übernommen. Sie bleiben in {os.path.dirname(rclone.rescue_base(acc.id))}.")
         dlg.format_secondary_text(msg)
         dlg.add_buttons("Abbrechen", Gtk.ResponseType.CANCEL,
                         "Synchronisierung beenden" if acc.is_library else "Verknüpfung aufheben",
                         Gtk.ResponseType.OK)
-        if dlg.run() == Gtk.ResponseType.OK:
-            dlg.destroy()
+        res = dlg.run()
+        dlg.destroy()
+        if res == Gtk.ResponseType.OK and not self._backup_active(acc):
 
             def work():
                 children = [r.account for r in self.app.engine.runtimes.values()
@@ -212,8 +233,7 @@ class SettingsWindow(Gtk.Window):
                             GLib.idle_add(self.app.remove_bookmark, org)
                 GLib.idle_add(self.app.on_accounts_changed)
             threading.Thread(target=work, daemon=True).start()
-        else:
-            dlg.destroy()
+        return False
 
     # ------------------------------------------------------------ Synchronisierung
 

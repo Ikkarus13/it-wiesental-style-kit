@@ -388,21 +388,15 @@ check("Browser-Formate erkannt (auch für die Zwischenablage)",
       and not fileops.browser_targets(["x-special/gnome-copied-files", "text/uri-list"]))
 
 # ---------------------------------------------------------------- Netzwerkorte: kein Hängen
-class SlowFolder:
-    _gfile = Gio.File.new_for_path(src_dir)
-
-    def _slow_location(self):
-        return True
-
-
 calls = []
-r = folderview.FolderView._query_infos(
-    SlowFolder(), [Gio.File.new_for_path(secret), Gio.File.new_for_path(src_dir + "/fehlt")],
-    lambda res, failed: calls.append((threading.current_thread().name, len(res), len(failed))))
+folderview._InfoLoader(lambda _loader, res: calls.extend(
+    (threading.current_thread().name, info is not None) for _nr, _gf, info in res)).request(
+        1, [Gio.File.new_for_path(secret), Gio.File.new_for_path(src_dir + "/fehlt")])
 check("Netzwerkort: Abfrage läuft nicht im Hauptthread (kehrt sofort zurück)",
-      r is False and not calls)
+      not calls)
 check("… Ergebnis kommt im Hauptthread an (1 gefunden, 1 fehlt)",
-      spin(lambda: calls) and calls[0] == (threading.main_thread().name, 1, 1))
+      spin(lambda: len(calls) == 2) and sorted(calls) == [(threading.main_thread().name, False),
+                                                          (threading.main_thread().name, True)])
 
 # ---------------------------------------------------------------- Funde der dritten Prüfung
 import struct  # noqa: E402

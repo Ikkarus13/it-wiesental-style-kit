@@ -23,7 +23,7 @@ ICON_SIZE = 96             # Icon, wenn es keine Vorschau gibt
 MAX_PREVIEW_BYTES = 80 * 1024 * 1024
 MAX_MULTI = 5000           # bei Mehrfachauswahl höchstens so viele Dateien abfragen
 
-_ATTRS = places.FILE_ATTRS + ",standard::allocated-size"
+_ATTRS = places.FILE_ATTRS + ",standard::allocated-size,time::modified-usec"
 
 PLACEHOLDER = "Wählen Sie eine Datei aus, um Details anzuzeigen."
 
@@ -118,13 +118,15 @@ def _load_image(gfile, target, cancel):
     return pb, dims.get("wh")
 
 
-def _thumbnail(gfile, info, target):
+def _thumbnail(gfile, info, target, create=True):
     uri = gfile.get_uri()
     path = _cached_thumbnail(uri)
     if path is None and info.has_attribute("thumbnail::path"):
         path = info.get_attribute_byte_string("thumbnail::path")
     if path:
         return _scaled_file(path, target)
+    if not create:
+        return None
     # noch keins vorhanden → erzeugen lassen (wie Nemo), nur lokal und nicht zu gross
     factory = _thumbnail_factory()
     ct = places.content_type(info)
@@ -195,6 +197,10 @@ def _parent_text(gfile, info):
     return parent.get_parse_name()
 
 
+def _signature(info):
+    return (_time(info, "modified"), info.get_attribute_uint32("time::modified-usec"), info.get_size())
+
+
 def _time(info, key):
     attr = f"time::{key}"
     return info.get_attribute_uint64(attr) if info.has_attribute(attr) else 0
@@ -215,6 +221,9 @@ class DetailsPane(Gtk.ScrolledWindow):
         super().__init__()
         self.host = host
         self._gen = 0
+        self._key = None            # was gezeigt wird bzw. gerade geladen wird
+        self._sig = None            # Änderungszeit/Grösse dazu (None = noch nicht geladen)
+        self._rechecking = False
         self._timer = 0
         self._cancel = None
         self._dims_row = None
@@ -288,16 +297,56 @@ class DetailsPane(Gtk.ScrolledWindow):
     # ------------------------------------------------------------------
     # Öffentliche API
     # ------------------------------------------------------------------
-    def show_items(self, location, gfiles):
+    def show_items(self, location, gfiles, force=False):
+        gfiles = [g for g in (gfiles or []) if g is not None]
+        key = self._key_of(location, gfiles)
+        if key is not None and key == self._key and not force:
+            # gleiche Datei/gleicher Ordner (update_state kommt oft): Bild und
+            # Anzahl nur bei einer Änderung neu laden
+            self._recheck(location, gfiles)
+            return
+        self._key, self._sig = key, None
         self._gen += 1
         if self._cancel is not None:
             self._cancel.set()
             self._cancel = None
         if self._timer:
             GLib.source_remove(self._timer)
-        gfiles = [g for g in (gfiles or []) if g is not None]
         # kurz entprellen: beim Durchlaufen mit Pfeiltasten nicht jede Datei laden
         self._timer = GLib.timeout_add(40, self._start, self._gen, location, gfiles)
+
+    def _show_hidden(self):
+        config = getattr(self.host, "config", None)
+        return bool(config.get("show_hidden", False)) if config is not None else False
+
+    def _key_of(self, location, gfiles):
+        """Kennung der Anzeige; None = immer neu (Mehrfachauswahl, Start, Dieser PC)."""
+        if len(gfiles) > 1 or (not gfiles and (not location or places.is_virtual(location))):
+            return None
+        path = gfiles[0].get_path() if gfiles else None
+        status = cloudstatus.state(path, False) if path else None
+        return (gfiles[0].get_uri() if gfiles else location, bool(gfiles), status, self._show_hidden())
+
+    def _recheck(self, location, gfiles):
+        if self._rechecking or self._sig is None:
+            return
+        self._rechecking = True
+        gen, key = self._gen, self._key
+        g = gfiles[0] if gfiles else Gio.File.new_for_uri(location)
+
+        def work():
+            try:
+                sig = _signature(g.query_info(_ATTRS, Gio.FileQueryInfoFlags.NONE, None))
+            except GLib.Error:
+                sig = None
+            GLib.idle_add(done, sig)
+
+        def done(sig):
+            self._rechecking = False
+            if gen == self._gen and key == self._key and sig != self._sig:
+                self.show_items(location, gfiles, force=True)
+            return False
+        threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------------
     def _preview_target(self):
@@ -330,14 +379,16 @@ class DetailsPane(Gtk.ScrolledWindow):
             mode = "single" if len(gfiles) == 1 else "multi"
         cancel = threading.Event()
         self._cancel = cancel
-        config = getattr(self.host, "config", None)
-        show_hidden = bool(config.get("show_hidden", False)) if config is not None else False
+        # OneDrive „nur online“: Lesen würde die Datei herunterladen
+        path = gfiles[0].get_path() if mode == "single" else None
+        online = bool(path) and cloudstatus.online_only(path)
         t = threading.Thread(target=self._worker, daemon=True,
-                             args=(gen, cancel, mode, gfiles, show_hidden, self._preview_target()))
+                             args=(gen, cancel, mode, gfiles, self._show_hidden(),
+                                   self._preview_target(), online))
         t.start()
         return False
 
-    def _worker(self, gen, cancel, mode, gfiles, show_hidden, target):
+    def _worker(self, gen, cancel, mode, gfiles, show_hidden, target, online=False):
         infos = []
         for g in gfiles[:MAX_MULTI]:
             if cancel.is_set():
@@ -360,11 +411,11 @@ class DetailsPane(Gtk.ScrolledWindow):
             extra["count"] = _count_children(g, show_hidden, cancel)
         elif info.get_size() <= MAX_PREVIEW_BYTES:
             pb = None
-            if _is_image(info):
+            if _is_image(info) and not online:
                 pb, wh = _load_image(g, target, cancel)
                 extra["dims"] = wh
             if pb is None and not cancel.is_set():
-                pb = _thumbnail(g, info, target)
+                pb = _thumbnail(g, info, target, create=not online)
             extra["preview"] = pb
         if not cancel.is_set():
             GLib.idle_add(self._apply_extra, gen, extra)
@@ -374,6 +425,7 @@ class DetailsPane(Gtk.ScrolledWindow):
     # ------------------------------------------------------------------
     def _apply_placeholder(self, gen):
         if gen == self._gen:
+            self._key = None        # nicht lesbar: beim nächsten Mal wieder versuchen
             self._show_placeholder()
         return False
 
@@ -428,6 +480,7 @@ class DetailsPane(Gtk.ScrolledWindow):
     def _apply_info(self, gen, mode, infos, total):
         if gen != self._gen:
             return False
+        self._sig = _signature(infos[0][1])
         self._clear()
         if mode == "multi":
             self._fill_multi(infos, total)
